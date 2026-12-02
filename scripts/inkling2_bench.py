@@ -163,7 +163,7 @@ def _run_short_sections(dec, tok, drafter, runner, guard, hold_pr, code_pr, llam
 
     # ---- HOLD ----
     print("\n=== 1A. HOLD Prompt (C=1728, n=128) ===", flush=True)
-    psnap_hold = runner.prefill_with_snapshot(hold_pr, prefill_chunk=256)
+    psnap_hold = runner.prefill_with_snapshot(hold_pr, prefill_chunk=512)
     hold_prefill_s = round(psnap_hold["prefill_s"], 2)
     print(f"HOLD prefill_s={psnap_hold['prefill_s']:.2f}s", flush=True)
     plain_hold = bench_plain_m1(dec, runner, psnap_hold, C, n_gen=args.n_gen, reps=args.reps)
@@ -179,7 +179,7 @@ def _run_short_sections(dec, tok, drafter, runner, guard, hold_pr, code_pr, llam
             torch.cuda.empty_cache()
             drafter = Inkling2DSparkDrafter.from_pretrained(dec, MODEL_DIR, max_context=4096, kv_mode="bf16", head_mode=head_mode, vram_guard=guard)
             runner = Inkling2DSparkRunner(dec, drafter)
-            psnap_hold = runner.prefill_with_snapshot(hold_pr, prefill_chunk=256)
+            psnap_hold = runner.prefill_with_snapshot(hold_pr, prefill_chunk=512)
         for nd in draft_ks:
             res_h = runner.decode_from_snapshot(psnap_hold, max_new=args.n_gen, n_draft=nd, use_cuda_graph=True)
             viol, ties = _judge_spec_tokens(dec, runner, psnap_hold, plain_hold["tokens"], plain_hold["logits"], res_h["tokens"])
@@ -201,7 +201,7 @@ def _run_short_sections(dec, tok, drafter, runner, guard, hold_pr, code_pr, llam
 
     # ---- CODE ----
     print("\n=== 1B. CODE Prompt (C=1728, n=128) ===", flush=True)
-    psnap_code = runner.prefill_with_snapshot(code_pr, prefill_chunk=256)
+    psnap_code = runner.prefill_with_snapshot(code_pr, prefill_chunk=512)
     print(f"CODE prefill_s={psnap_code['prefill_s']:.2f}s", flush=True)
     plain_code = bench_plain_m1(dec, runner, psnap_code, C, n_gen=args.n_gen, reps=args.reps)
     print(f"Plain M=1 code: {plain_code['tokens_per_s']:.2f} tok/s ({plain_code['ms_per_token']:.2f} ms/tok)", flush=True)
@@ -214,7 +214,7 @@ def _run_short_sections(dec, tok, drafter, runner, guard, hold_pr, code_pr, llam
             torch.cuda.empty_cache()
             drafter = Inkling2DSparkDrafter.from_pretrained(dec, MODEL_DIR, max_context=4096, kv_mode="bf16", head_mode=head_mode, vram_guard=guard)
             runner = Inkling2DSparkRunner(dec, drafter)
-            psnap_code = runner.prefill_with_snapshot(code_pr, prefill_chunk=256)
+            psnap_code = runner.prefill_with_snapshot(code_pr, prefill_chunk=512)
         for nd in draft_ks:
             res_c = runner.decode_from_snapshot(psnap_code, max_new=args.n_gen, n_draft=nd, use_cuda_graph=True)
             viol_c, ties_c = _judge_spec_tokens(dec, runner, psnap_code, plain_code["tokens"], plain_code["logits"], res_c["tokens"])
@@ -280,7 +280,7 @@ def _run_short_sections(dec, tok, drafter, runner, guard, hold_pr, code_pr, llam
     }
     clean_results = {}
     for cname, cpr in clean_prompts.items():
-        ps_cl = runner.prefill_with_snapshot(cpr, prefill_chunk=256)
+        ps_cl = runner.prefill_with_snapshot(cpr, prefill_chunk=512)
         p_cl = bench_plain_m1(dec, runner, ps_cl, int(cpr.numel()), n_gen=args.n_gen, reps=args.reps)
         rcl = runner.decode_from_snapshot(ps_cl, max_new=args.n_gen, n_draft=best_k, use_cuda_graph=True)
         viol_cl, ties_cl = _judge_spec_tokens(dec, runner, ps_cl, p_cl["tokens"], p_cl["logits"], rcl["tokens"])
@@ -419,7 +419,8 @@ def main():
                 gc.collect()
                 torch.cuda.empty_cache()
 
-                ps_h = runner.prefill_with_snapshot(pr_hold, prefill_chunk=256)
+                pf_chunk = 512 if ctx <= 32768 else 256
+                ps_h = runner.prefill_with_snapshot(pr_hold, prefill_chunk=pf_chunk)
                 p_h = bench_plain_m1(dec, runner, ps_h, prompt_len, n_gen=args.n_gen, reps=min(2, args.reps))
 
                 rh0 = runner.decode_from_snapshot(ps_h, max_new=args.n_gen, n_draft=best_k, use_cuda_graph=True)
@@ -435,7 +436,7 @@ def main():
                     hold_adapt_tps = round(statistics.median(tps_ha), 2)
                 del ps_h
 
-                ps_c = runner.prefill_with_snapshot(pr_code, prefill_chunk=256)
+                ps_c = runner.prefill_with_snapshot(pr_code, prefill_chunk=pf_chunk)
                 rc0 = runner.decode_from_snapshot(ps_c, max_new=args.n_gen, n_draft=best_k, use_cuda_graph=True)
                 tps_c = [runner.decode_from_snapshot(ps_c, max_new=args.n_gen, n_draft=best_k, use_cuda_graph=True)["tokens_per_s"] for _ in range(args.reps)]
                 del ps_c

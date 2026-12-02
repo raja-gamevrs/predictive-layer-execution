@@ -251,3 +251,54 @@ def test_triton_rms_norm_f32_exactness(D, M):
     hs_t = add_rms_norm_scale_f32(h, a, wp, sc, eps)
     hs_r = (h + _ref(a, wp)) * sc
     assert (hs_t.float() - hs_r.float()).abs().max() <= 2e-2
+
+
+def _pack_e2m1_ref(vals: torch.Tensor) -> torch.Tensor:
+    grid = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=vals.device)
+    mag = (vals.abs()[..., None] == grid).float().argmax(-1)
+    codes = (mag | ((vals < 0).long() << 3)).to(torch.uint8)
+    return codes[:, 0::2] | (codes[:, 1::2] << 4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("M", [1, 5, 64])
+def test_w4_nvfp4_swiglu_and_w8_fp8(M):
+    from radan_engine.kernels import w4_nvfp4, w4_nvfp4_swiglu, w8_fp8
+
+    torch.manual_seed(11 + M)
+    N, K = 64, 256
+    grid = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device="cuda")
+    x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) * 0.25
+
+    def make_nvfp4(rows):
+        vals = grid[torch.randint(0, 8, (rows, K), device="cuda")] * torch.where(
+            torch.rand(rows, K, device="cuda") < 0.5, -1.0, 1.0
+        )
+        vals[vals == 0] = 0.0
+        w_u8 = _pack_e2m1_ref(vals).contiguous()
+        sc = (torch.rand((rows, K // 16), device="cuda") * 2.0 + 0.25).to(torch.float8_e4m3fn)
+        s2 = torch.tensor(0.015, device="cuda", dtype=torch.float32)
+        w_ref = (vals.view(rows, K // 16, 16) * sc.float()[..., None]).view(rows, K) * s2
+        return w_u8, sc, s2, w_ref.to(torch.bfloat16)
+
+    gw, gs, gs2, g_ref = make_nvfp4(N)
+    uw, us, us2, u_ref = make_nvfp4(N)
+
+    y_nv = w4_nvfp4(x, gw, gs, gs2)
+    ref_nv = torch.nn.functional.linear(x, g_ref)
+    assert (y_nv.float() - ref_nv.float()).norm() / ref_nv.float().norm() < 5e-3
+
+    y_sw = w4_nvfp4_swiglu(x, gw, gs, gs2, uw, us, us2)
+    ref_sw = torch.nn.functional.silu(torch.nn.functional.linear(x, g_ref)) * torch.nn.functional.linear(x, u_ref)
+    assert (y_sw.float() - ref_sw.float()).norm() / ref_sw.float().norm() < 1e-2
+
+    wf8 = (torch.randn((N, K), device="cuda") * 4.0).to(torch.float8_e4m3fn)
+    ws = torch.tensor(0.02, device="cuda", dtype=torch.float32)
+    y_fp8 = w8_fp8(x, wf8, ws)
+    ref_fp8 = torch.nn.functional.linear(x, (wf8.float() * ws).to(torch.bfloat16))
+    tol_fp8 = 5e-3 if M <= 16 else 5e-2
+    assert (y_fp8.float() - ref_fp8.float()).norm() / ref_fp8.float().norm() < tol_fp8
+    if M == 5:
+        assert (y_fp8[0] - w8_fp8(x[:1], wf8, ws)[0]).abs().max() <= 1e-3
+        assert (y_nv[0] - w4_nvfp4(x[:1], gw, gs, gs2)[0]).abs().max() <= 1e-3
+        assert (y_sw[0] - w4_nvfp4_swiglu(x[:1], gw, gs, gs2, uw, us, us2)[0]).abs().max() <= 1e-3

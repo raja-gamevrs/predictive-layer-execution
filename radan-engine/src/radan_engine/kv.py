@@ -82,7 +82,7 @@ def _kv_step(Q_lo, Q_hi, K, V, KS, VS, n, nmask, ok, kv, sk_kv, sk_n, ss_kv, ss_
     return m_new, l_i, acc_lo, acc_hi
 
 
-@triton.autotune(configs=_configs(), key=["HALF", "MODE", "ROWS_TOTAL", "ROWS"], prune_configs_by={"early_config_prune": _prune})
+@triton.autotune(configs=_configs(), key=["HALF", "MODE", "ROWS"], prune_configs_by={"early_config_prune": _prune})
 @triton.jit
 def _attn_split(Q, K, V, KS, VS, POS0, O, MX, LS,
                 T, G, ROWS_TOTAL, SPLIT, qk_scale,
@@ -341,7 +341,7 @@ class KVStore:
                                torch.empty(self.kv, rows, D, device=self.dev, dtype=torch.bfloat16))
         O, MX, LS, OUT = self._bufs[key]
         K, V, KS, VS = self.k[j], self.v[j], self.ks[j], self.vs[j]
-        R = 16 if rows <= 16 or D > 256 else 32           # all verify rows of a KV head in one program when they fit
+        R = 16 if T <= 16 or rows <= 16 or D > 256 else 32
         rb = -(-rows // R)
         _attn_split[(self.kv, self.ns, rb)](
             qr, K, V, KS, VS, pos0, O, MX, LS,

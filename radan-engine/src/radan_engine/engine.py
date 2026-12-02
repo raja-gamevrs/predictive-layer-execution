@@ -72,6 +72,13 @@ def _is_packed(config: dict) -> bool:
     return q.get("quant_method") == "compressed-tensors" or q.get("format") == "pack-quantized"
 
 
+def _is_modelopt_nvfp4(config: dict, model_dir: Path | None = None) -> bool:
+    q = config.get("quantization_config") or config.get("text_config", {}).get("quantization_config") or {}
+    if q.get("quant_method") == "modelopt" or q.get("quant_algo") in ("NVFP4", "MIXED_PRECISION"):
+        return True
+    return model_dir is not None and (model_dir / "hf_quant_config.json").exists()
+
+
 def _detect_family(path: str | Path) -> tuple[str, dict]:
     """Detect model family and raw config/GGUF metadata from an HF directory or .gguf file."""
     p = Path(path)
@@ -303,6 +310,28 @@ class Engine:
                     dspark_runner = Inkling2DSparkRunner(dec, dspark_drafter)
             tokenizer = _resolve_tokenizer(path, tokenizer_path)
 
+        elif family == "qwen35" and not (p.is_file() or p.suffix.lower() == ".gguf") and _is_modelopt_nvfp4(cfg, p):
+            from radan_engine.qwen35_decode import Qwen35Decoder
+
+            if weights in ("auto", "native", "nvfp4"):
+                weights = "nvfp4_fp8"
+            else:
+                raise ValueError(f"Qwen3.5/3.8 ModelOpt NVFP4 runs native NVFP4/FP8 weights (got weights={weights!r})")
+            tc = cfg.get("text_config", cfg)
+            has_mtp = int(tc.get("mtp_num_hidden_layers", 0)) > 0 or (p / "model_mtp.safetensors").exists()
+            if draft == "auto":
+                draft = "adaptive" if has_mtp else "none"
+            if k is None:
+                k = 4 if draft != "none" else 0
+            with torch.inference_mode():
+                dec = Qwen35Decoder.from_nvfp4(path, max_len=max_context, device=device, kv_mode=eff_kv, vram_guard=guard)
+                dec.compile_step(True)
+                if draft in ("adaptive", "mtp", "tree") and has_mtp:
+                    from radan_engine.mtp_spec import MTPLayer
+
+                    mtp_obj = MTPLayer(dec, path, head="dec")
+            tokenizer = _resolve_tokenizer(path, tokenizer_path)
+
         elif family == "qwen35" and (p.is_file() or p.suffix.lower() == ".gguf"):
             from radan_engine.qwen35_decode import Qwen35Decoder
 
@@ -477,7 +506,7 @@ class Engine:
         self._fit(P + n + 64 + 8 * (max(1, self.k) + 1))
 
         sparse_win = (2048 if P + n >= 16384 else 0) if self.draft_window is None else self.draft_window
-        chunk = 256 if self.family == "inkling2" else (1024 if self.family in ("gemma", "gemma4_moe") else (2048 if P + n < 65536 else 512))
+        chunk = (512 if P + n <= 32768 else 256) if self.family == "inkling2" else (1024 if self.family in ("gemma", "gemma4_moe") else (2048 if P + n < 65536 else 512))
         eos_set = self._eos_ids() if stop_at_eos else set()
 
         prefill_s = 0.0

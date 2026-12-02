@@ -26,6 +26,8 @@ from radan_engine.inkling2_kernels import (
     inkling_attn_res,
     inkling_full_kvstore_attn,
     inkling_k_l2_clip,
+    inkling_prefill_full_attn,
+    inkling_prefill_sliding_attn,
     inkling_scaled_l2_clip,
     inkling_sliding_attn,
     static_sconv_forward,
@@ -110,8 +112,7 @@ class _LayerWeights:
     mlp_res_q: torch.Tensor           # (H,)
     # Loop controllers (optional, 4 gates: q, k, v, mlp)
     ctrl_down: list[torch.Tensor] | None     # 4 x BF16 (64, 4608)
-    ctrl_forget: list[torch.Tensor] | None   # 4 x F32 (2304, 64)
-    ctrl_gain: list[torch.Tensor] | None     # 4 x F32 (2304, 64)
+    ctrl_fg: list[torch.Tensor] | None       # 4 x F32 (4608, 64) concat([forget, gain])
     # MoE router + experts
     router_w: torch.Tensor            # F32 (E, H)
     router_b: torch.Tensor            # F32 (E,)
@@ -418,13 +419,14 @@ class Inkling2LoopedDecoder:
             attn_res_q = take(f"attn_res.attn_queries.{lid - 1}").float() if lid > 0 else None
             mlp_res_q = take(f"attn_res.mlp_queries.{lid}").float()
 
-            ctrl_down = ctrl_forget = ctrl_gain = None
+            ctrl_down = ctrl_fg = None
             if is_loop:
-                ctrl_down, ctrl_forget, ctrl_gain = [], [], []
+                ctrl_down, ctrl_fg = [], []
                 for name in ("attn", "k", "v", "mlp"):
                     ctrl_down.append(take(f"{p}.controllers.{name}.down_weight").to(torch.bfloat16).contiguous())
-                    ctrl_forget.append(take(f"{p}.controllers.{name}.forget_weight").float().contiguous())
-                    ctrl_gain.append(take(f"{p}.controllers.{name}.gain_weight").float().contiguous())
+                    cf = take(f"{p}.controllers.{name}.forget_weight").float()
+                    cg = take(f"{p}.controllers.{name}.gain_weight").float()
+                    ctrl_fg.append(torch.cat([cf, cg], dim=0).contiguous())
 
             router_w = take(f"{p}.mlp.gate.weight").float().contiguous()
             router_b = take(f"{p}.mlp.gate.bias").float().contiguous()
@@ -453,7 +455,7 @@ class Inkling2LoopedDecoder:
                 mlp_norm=mlp_norm,
                 k_sconv_w=k_sw, v_sconv_w=v_sw, attn_sconv_w=attn_sw, mlp_sconv_w=mlp_sw,
                 attn_res_q=attn_res_q, mlp_res_q=mlp_res_q,
-                ctrl_down=ctrl_down, ctrl_forget=ctrl_forget, ctrl_gain=ctrl_gain,
+                ctrl_down=ctrl_down, ctrl_fg=ctrl_fg,
                 router_w=router_w, router_b=router_b, moe_fmt=moe_fmt,
                 w13_w=w13_w, w13_s=w13_s, w13_amax=w13_am, w13_denom=w13_dn,
                 w2_w=w2_w, w2_s=w2_s, w2_amax=w2_am, w2_denom=w2_dn,
@@ -533,13 +535,14 @@ class Inkling2LoopedDecoder:
             attn_res_q = lyr.attention_input.query.detach().to(device, torch.float32) if lid > 0 else None
             mlp_res_q = lyr.mlp_input.query.detach().to(device, torch.float32)
 
-            ctrl_down = ctrl_forget = ctrl_gain = None
+            ctrl_down = ctrl_fg = None
             if is_loop:
-                ctrl_down, ctrl_forget, ctrl_gain = [], [], []
+                ctrl_down, ctrl_fg = [], []
                 for gmod in (lyr.q_message_gate, lyr.k_message_gate, lyr.v_message_gate, lyr.mlp_message_gate):
                     ctrl_down.append(gmod.down_proj.weight.detach().to(device, torch.bfloat16).contiguous())
-                    ctrl_forget.append(gmod.forget_gate_proj.weight.detach().to(device, torch.float32).contiguous())
-                    ctrl_gain.append(gmod.message_gate_proj.weight.detach().to(device, torch.float32).contiguous())
+                    cf = gmod.forget_gate_proj.weight.detach().to(device, torch.float32)
+                    cg = gmod.message_gate_proj.weight.detach().to(device, torch.float32)
+                    ctrl_fg.append(torch.cat([cf, cg], dim=0).contiguous())
 
             router_w = lyr.mlp.gate.weight.detach().to(device, torch.float32).contiguous()
             router_b = lyr.mlp.gate.e_score_correction_bias.detach().to(device, torch.float32).contiguous()
@@ -560,7 +563,7 @@ class Inkling2LoopedDecoder:
                     attn_norm=attn_norm, q_in_norm=q_in_norm, k_in_norm=k_in_norm, v_in_norm=v_in_norm,
                     mlp_norm=mlp_norm, k_sconv_w=k_sw, v_sconv_w=v_sw, attn_sconv_w=attn_sw, mlp_sconv_w=mlp_sw,
                     attn_res_q=attn_res_q, mlp_res_q=mlp_res_q,
-                    ctrl_down=ctrl_down, ctrl_forget=ctrl_forget, ctrl_gain=ctrl_gain,
+                    ctrl_down=ctrl_down, ctrl_fg=ctrl_fg,
                     router_w=router_w, router_b=router_b, moe_fmt="mxfp8",
                     w13_w=w13_w, w13_s=w13_s, w2_w=w2_w, w2_s=w2_s,
                 ))
@@ -574,7 +577,7 @@ class Inkling2LoopedDecoder:
                     attn_norm=attn_norm, q_in_norm=q_in_norm, k_in_norm=k_in_norm, v_in_norm=v_in_norm,
                     mlp_norm=mlp_norm, k_sconv_w=k_sw, v_sconv_w=v_sw, attn_sconv_w=attn_sw, mlp_sconv_w=mlp_sw,
                     attn_res_q=attn_res_q, mlp_res_q=mlp_res_q,
-                    ctrl_down=ctrl_down, ctrl_forget=ctrl_forget, ctrl_gain=ctrl_gain,
+                    ctrl_down=ctrl_down, ctrl_fg=ctrl_fg,
                     router_w=router_w, router_b=router_b, moe_fmt="nvfp4",
                     w13_w=w13_w, w13_s=w13_s, w13_amax=w13_am, w13_denom=w13_dn,
                     w2_w=w2_w, w2_s=w2_s, w2_amax=w2_am, w2_denom=w2_dn,
@@ -587,7 +590,7 @@ class Inkling2LoopedDecoder:
                     attn_norm=attn_norm, q_in_norm=q_in_norm, k_in_norm=k_in_norm, v_in_norm=v_in_norm,
                     mlp_norm=mlp_norm, k_sconv_w=k_sw, v_sconv_w=v_sw, attn_sconv_w=attn_sw, mlp_sconv_w=mlp_sw,
                     attn_res_q=attn_res_q, mlp_res_q=mlp_res_q,
-                    ctrl_down=ctrl_down, ctrl_forget=ctrl_forget, ctrl_gain=ctrl_gain,
+                    ctrl_down=ctrl_down, ctrl_fg=ctrl_fg,
                     router_w=router_w, router_b=router_b, moe_fmt="bf16",
                     w13_w=gu_int, w2_w=dn_hf.contiguous(),
                 ))
@@ -596,12 +599,11 @@ class Inkling2LoopedDecoder:
     # ---- Forward building blocks -----------------------------------------------------------------
 
     @staticmethod
-    def _message_gate(h: torch.Tensor, msg: torch.Tensor, w_down: torch.Tensor, w_forget: torch.Tensor, w_gain: torch.Tensor, eps: float) -> torch.Tensor:
+    def _message_gate(h: torch.Tensor, msg: torch.Tensor, w_down: torch.Tensor, w_fg: torch.Tensor, eps: float) -> torch.Tensor:
         hn = unweighted_rms_norm_f32(h, eps=eps, out_dtype=torch.bfloat16)
         mn = unweighted_rms_norm_f32(msg, eps=eps, out_dtype=torch.bfloat16)
         g = F.linear(torch.cat([hn, mn], dim=-1), w_down).float()
-        fg = torch.tanh(F.linear(g, w_forget))
-        mg = torch.tanh(F.linear(g, w_gain))
+        fg, mg = torch.tanh(F.linear(g, w_fg)).chunk(2, dim=-1)
         return (1.0 - fg) * h.float() + mg * msg.float()
 
     def _run_moe(self, x: torch.Tensor, lw: _LayerWeights) -> torch.Tensor:
@@ -670,9 +672,9 @@ class Inkling2LoopedDecoder:
                     v_lin = F.linear(qin_bf, lw.w_v)
             else:
                 mq, mk, mv, m_mlp = messages.unbind(1)
-                qh_bf = rms_norm_f32(self._message_gate(attn_in, mq, lw.ctrl_down[0], lw.ctrl_forget[0], lw.ctrl_gain[0], self.eps).to(torch.bfloat16), lw.attn_norm, self.eps)
-                kh_bf = rms_norm_f32(self._message_gate(attn_in, mk, lw.ctrl_down[1], lw.ctrl_forget[1], lw.ctrl_gain[1], self.eps).to(torch.bfloat16), lw.attn_norm, self.eps)
-                vh_bf = rms_norm_f32(self._message_gate(attn_in, mv, lw.ctrl_down[2], lw.ctrl_forget[2], lw.ctrl_gain[2], self.eps).to(torch.bfloat16), lw.attn_norm, self.eps)
+                qh_bf = rms_norm_f32(self._message_gate(attn_in, mq, lw.ctrl_down[0], lw.ctrl_fg[0], self.eps).to(torch.bfloat16), lw.attn_norm, self.eps)
+                kh_bf = rms_norm_f32(self._message_gate(attn_in, mk, lw.ctrl_down[1], lw.ctrl_fg[1], self.eps).to(torch.bfloat16), lw.attn_norm, self.eps)
+                vh_bf = rms_norm_f32(self._message_gate(attn_in, mv, lw.ctrl_down[2], lw.ctrl_fg[2], self.eps).to(torch.bfloat16), lw.attn_norm, self.eps)
                 qin_bf = qh_bf
                 proj = F.linear(qh_bf, lw.w_qrgs)
                 q_raw, r_raw, g_raw, s_raw = proj.split([q_dim, r_dim, q_dim, self.n_heads], dim=-1)
@@ -690,9 +692,9 @@ class Inkling2LoopedDecoder:
                 qh = kh = vh = attn_in
             if messages is not None:
                 mq, mk, mv, m_mlp = messages.unbind(1)
-                qh = self._message_gate(qh, mq, lw.ctrl_down[0], lw.ctrl_forget[0], lw.ctrl_gain[0], self.eps)
-                kh = self._message_gate(kh, mk, lw.ctrl_down[1], lw.ctrl_forget[1], lw.ctrl_gain[1], self.eps)
-                vh = self._message_gate(vh, mv, lw.ctrl_down[2], lw.ctrl_forget[2], lw.ctrl_gain[2], self.eps)
+                qh = self._message_gate(qh, mq, lw.ctrl_down[0], lw.ctrl_fg[0], self.eps)
+                kh = self._message_gate(kh, mk, lw.ctrl_down[1], lw.ctrl_fg[1], self.eps)
+                vh = self._message_gate(vh, mv, lw.ctrl_down[2], lw.ctrl_fg[2], self.eps)
 
             qin_bf = rms_norm_f32(qh.to(torch.bfloat16), lw.q_in_norm, self.eps)
             kin_bf = rms_norm_f32(kh.to(torch.bfloat16), lw.k_in_norm, self.eps)
@@ -762,14 +764,16 @@ class Inkling2LoopedDecoder:
         # 3. MLP Input + Router + MoE + Post-MLP ShortConv
         mlp_in = inkling_attn_res(block_states, residual, lw.mlp_res_q, eps=self.eps)
         if messages is not None:
-            mlp_in = self._message_gate(mlp_in, messages[:, 3], lw.ctrl_down[3], lw.ctrl_forget[3], lw.ctrl_gain[3], self.eps)
+            mlp_in = self._message_gate(mlp_in, messages[:, 3], lw.ctrl_down[3], lw.ctrl_fg[3], self.eps)
         mlp_in_bf = rms_norm_f32(mlp_in.to(torch.bfloat16), lw.mlp_norm, self.eps)
         mlp_raw = self._run_moe(mlp_in_bf, lw)
         mlp_conv = static_sconv_forward(mlp_raw, self.conv_hid[eff_idx, 1], lw.mlp_sconv_w, update_state=update_state, cand_buf=cand_m).float()
         return (residual + mlp_conv).to(torch.bfloat16), block_states
 
     def _prefill_full_attn(self, q, k_all, v_all, rel_logits, sink, pos_start: int) -> torch.Tensor:
-        """Exact causal KV-tiled online-softmax prefill attention with relative bias and zero-value sink."""
+        """Exact causal FlashPrefill attention with relative bias and zero-value sink."""
+        if q.is_cuda:
+            return inkling_prefill_full_attn(q, k_all, v_all, rel_logits, sink, pos_start)
         M, H, HD = q.shape
         L = k_all.shape[0]
         g = H // self.n_kv_heads
@@ -817,6 +821,8 @@ class Inkling2LoopedDecoder:
         return out.transpose(0, 1).contiguous()
 
     def _prefill_sliding_attn(self, q, rk, rv, rel_logits, sink, pos_start: int) -> torch.Tensor:
+        if q.is_cuda:
+            return inkling_prefill_sliding_attn(q, rk, rv, rel_logits, sink, pos_start, self.window)
         M, H, HD = q.shape
         end = pos_start + M
         start_k = max(0, pos_start - (self.window - 1))

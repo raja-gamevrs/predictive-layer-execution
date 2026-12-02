@@ -268,3 +268,60 @@ def test_inkling2_dspark_spec_exactness(dspark_kv, head_mode, draft_window, use_
         res = runner.spec_decode_exact(prompt, max_new=18, n_draft=3, use_cuda_graph=use_graph, prefill_chunk=8)
         assert res["tokens"] == ref, f"DSpark spec mismatch: {res['tokens']} vs {ref}"
         assert res["rounds"] >= 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("pos_start", [0, 150])
+def test_inkling_prefill_flash_matches_reference(pos_start):
+    """Verify fused Triton FlashPrefill full & sliding kernels match exact PyTorch online-softmax & reference."""
+    import torch.nn.functional as F
+    from radan_engine.inkling2_kernels import inkling_prefill_full_attn, inkling_prefill_sliding_attn
+
+    torch.manual_seed(123 + pos_start)
+    M, H, HKV, HD = 130, 8, 2, 64
+    window, ring_cap, rel_dim = 64, 200, 128
+    end = pos_start + M
+
+    q = torch.randn((M, H, HD), device="cuda", dtype=torch.bfloat16) * 0.5
+    k_all = torch.randn((end, HKV, HD), device="cuda", dtype=torch.bfloat16) * 0.5
+    v_all = torch.randn((end, HKV, HD), device="cuda", dtype=torch.bfloat16) * 0.5
+    rel = torch.randn((M, H, rel_dim), device="cuda", dtype=torch.bfloat16) * 0.25
+    sink = torch.randn((M, H), device="cuda", dtype=torch.bfloat16) * 0.5
+
+    # Exact PyTorch reference for full causal + relative bias + zero-value sink
+    g = H // HKV
+    ke = k_all.transpose(0, 1).unsqueeze(1).expand(HKV, g, end, HD).reshape(H, end, HD)
+    ve = v_all.transpose(0, 1).unsqueeze(1).expand(HKV, g, end, HD).reshape(H, end, HD)
+    logits = torch.matmul(q.transpose(0, 1).float(), ke.transpose(1, 2).float()) * (HD ** -0.5)
+    qp = torch.arange(pos_start, end, device="cuda")[:, None]
+    kp = torch.arange(0, end, device="cuda")[None, :]
+    dist = qp - kp
+    vrel = (dist >= 0) & (dist < rel_dim)
+    rb = rel.transpose(0, 1).float().gather(-1, dist.clamp(0, rel_dim - 1).unsqueeze(0).expand(H, M, end))
+    logits = (logits + rb.masked_fill(~vrel.unsqueeze(0), 0.0)).masked_fill((dist < 0).unsqueeze(0), float("-inf"))
+    probs = F.softmax(torch.cat([logits, sink.transpose(0, 1).float().unsqueeze(-1)], dim=-1), dim=-1)[..., :-1]
+    ref_full = torch.matmul(probs, ve.float()).transpose(0, 1).to(torch.bfloat16)
+
+    tri_full = inkling_prefill_full_attn(q, k_all, v_all, rel, sink, pos_start)
+    assert (tri_full.float() - ref_full.float()).abs().max().item() <= 2e-2
+
+    # Ring-buffered sliding window reference (covering wrap-around across ring_cap=72)
+    rk = torch.zeros((ring_cap, HKV, HD), device="cuda", dtype=torch.bfloat16)
+    rv = torch.zeros((ring_cap, HKV, HD), device="cuda", dtype=torch.bfloat16)
+    start_k = max(0, pos_start - (window - 1))
+    kp_s = torch.arange(start_k, end, device="cuda")
+    rk[kp_s % ring_cap] = k_all[kp_s]
+    rv[kp_s % ring_cap] = v_all[kp_s]
+    L = kp_s.numel()
+    kes = k_all[kp_s].transpose(0, 1).unsqueeze(1).expand(HKV, g, L, HD).reshape(H, L, HD)
+    ves = v_all[kp_s].transpose(0, 1).unsqueeze(1).expand(HKV, g, L, HD).reshape(H, L, HD)
+    l_s = torch.matmul(q.transpose(0, 1).float(), kes.transpose(1, 2).float()) * (HD ** -0.5)
+    dist_s = qp - kp_s[None, :]
+    valid_s = (dist_s >= 0) & (dist_s < min(window, rel_dim))
+    rb_s = rel.transpose(0, 1).float().gather(-1, dist_s.clamp(0, rel_dim - 1).unsqueeze(0).expand(H, M, L))
+    l_s = (l_s + rb_s.masked_fill(~valid_s.unsqueeze(0), 0.0)).masked_fill(~valid_s.unsqueeze(0), float("-inf"))
+    p_s = F.softmax(torch.cat([l_s, sink.transpose(0, 1).float().unsqueeze(-1)], dim=-1), dim=-1)[..., :-1]
+    ref_slide = torch.matmul(p_s, ves.float()).transpose(0, 1).to(torch.bfloat16)
+
+    tri_slide = inkling_prefill_sliding_attn(q, rk, rv, rel, sink, pos_start, window)
+    assert (tri_slide.float() - ref_slide.float()).abs().max().item() <= 2e-2

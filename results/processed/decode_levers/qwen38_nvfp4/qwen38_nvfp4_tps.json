@@ -1,0 +1,102 @@
+{
+  "model": "nvidia/Qwen3.8-27B-NVFP4",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "load_vram_gb": 21.7,
+  "clean_prompts": {
+    "clean_lru_code": {
+      "prompt_len": 91,
+      "prefill_s": 12.82,
+      "prefill_tps": 7.1,
+      "plain_tps": 58.89,
+      "mtp4_tps": 110.47,
+      "mtp4_accept": 0.4511,
+      "adaptive_tps": 106.92,
+      "adaptive_accept": 0.4908,
+      "violations": 0,
+      "near_ties": 4,
+      "vram_used_gb": 23.56,
+      "preview": "We need answer user: \"Write a clean, well-typed Python implementation of an LRU cache using a doubly linked list and hash map supporting get(key)"
+    },
+    "clean_json": {
+      "prompt_len": 83,
+      "prefill_s": 0.154,
+      "prefill_tps": 540.6,
+      "plain_tps": 58.67,
+      "mtp4_tps": 138.96,
+      "mtp4_accept": 0.6319,
+      "adaptive_tps": 137.28,
+      "adaptive_accept": 0.6763,
+      "violations": 0,
+      "near_ties": 1,
+      "vram_used_gb": 23.7,
+      "preview": "We need to respond to user: \"Return ONLY a JSON array of 10 structured server config objects each with id, host, port, region, tls"
+    },
+    "clean_chat": {
+      "prompt_len": 69,
+      "prefill_s": 0.152,
+      "prefill_tps": 454.0,
+      "plain_tps": 58.43,
+      "mtp4_tps": 100.43,
+      "mtp4_accept": 0.39,
+      "adaptive_tps": 97.15,
+      "adaptive_accept": 0.4098,
+      "violations": 0,
+      "near_ties": 7,
+      "vram_used_gb": 23.82,
+      "preview": "We need answer user: \"Explain why modern CPUs use branch predictors and multi-level caches in clear technical detail.\" Need produce final. Need think through content."
+    }
+  },
+  "context_sweep": [
+    {
+      "prompt_len": 1728,
+      "prefill_s": 1.641,
+      "prefill_tps": 1052.7,
+      "plain_tps": 58.21,
+      "mtp4_tps": 172.47,
+      "mtp4_accept": 0.8448,
+      "adaptive_tps": 166.79,
+      "adaptive_accept": 0.8362,
+      "violations": 0,
+      "near_ties": 0,
+      "vram_used_gb": 23.58,
+      "preview": " at the 1967 Five Nations Championship . It was first sung at Twickenham in 1972 .   = = = = =",
+      "context": 2048,
+      "kv_mode": "bf16",
+      "draft_window": 0
+    },
+    {
+      "prompt_len": 32448,
+      "prefill_s": 18.791,
+      "prefill_tps": 1726.8,
+      "plain_tps": 53.46,
+      "mtp4_tps": 79.91,
+      "mtp4_accept": 0.3259,
+      "adaptive_tps": 86.69,
+      "adaptive_accept": 0.4432,
+      "violations": 0,
+      "near_ties": 0,
+      "vram_used_gb": 27.4,
+      "preview": "listenable .   = = Background = =   In 1967 , Bob Dylan and the Band , a group of musicians from upstate New York",
+      "context": 32768,
+      "kv_mode": "bf16",
+      "draft_window": 2048
+    },
+    {
+      "prompt_len": 130752,
+      "prefill_s": 127.729,
+      "prefill_tps": 1023.7,
+      "plain_tps": 48.9,
+      "mtp4_tps": 74.09,
+      "mtp4_accept": 0.3364,
+      "adaptive_tps": 70.35,
+      "adaptive_accept": 0.3382,
+      "violations": 0,
+      "near_ties": 2,
+      "vram_used_gb": 28.5,
+      "preview": " television critics . In the book I Can 't Believe It 's a B @-@ Movie and You Can 't See It ! , TV Guide ranked",
+      "context": 131072,
+      "kv_mode": "int4",
+      "draft_window": 2048
+    }
+  ]
+}

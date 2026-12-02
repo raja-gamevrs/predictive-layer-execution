@@ -30,7 +30,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from radan_engine.decode import SpecPlan, int4_linear, int4_pack_codes
 from radan_engine.gemma4_decode import bmm_attention
 from radan_engine.gguf_loader import GGML_Q2_0, GGML_Q4_0, GGUFFile
-from radan_engine.kernels import dequant_q2_0_rows, fwht_1024, w2_bonsai, w4_q40
+from radan_engine.kernels import dequant_q2_0_rows, fwht_1024, w2_bonsai, w4_nvfp4, w4_nvfp4_swiglu, w4_q40, w8_fp8
 from radan_engine.vram import VRAMGuard, estimate_kv_bytes
 
 
@@ -57,7 +57,11 @@ def _f_delta_step(conv_state, mixed, conv_w, S, b, a, A_log, dt_bias, z, norm_w,
     """One-token Gated DeltaNet step (as Qwen35Decoder._delta for T = 1), conv as a 4-term sum:
     returns the new conv state, the new recurrent state and the gated-norm output (1, lv * dv)."""
     full = torch.cat([conv_state[0], mixed.t()], -1).to(conv_w.dtype)                 # (C, 4)
-    conv = F.silu((full.float() * conv_w.float()).sum(-1)).to(mixed.dtype)              # (C,)
+    cw = conv_w.float()
+    cs = full[:, 0].float() * cw[:, 0]
+    for i in range(1, conv_w.shape[-1]):
+        cs = cs + full[:, i].float() * cw[:, i]
+    conv = F.silu(cs).to(mixed.dtype)                                                  # (C,)
     q, k, v = conv.split([lk * dk, lk * dk, lv * dv])
     r = lv // lk
     qa = q.view(lk, dk).repeat_interleave(r, 0).float()
@@ -237,6 +241,9 @@ class Qwen35Decoder:
         self.theta = theta
         self.n_attn = count["attn"]
         self.n_delta = count["delta"]
+        for L in self.layers:
+            if L["type"] == "delta" and "ba" not in L and L["b"].dtype == L["a"].dtype:
+                L["ba"] = torch.cat([L["b"], L["a"]], dim=0).contiguous()
         # fused q/k norm weights (L1): per attention layer, (nh + nkv, hd) of (1 + norm weight)
         ws = [torch.cat([(1 + l["qn"].float()).expand(self.nh, -1), (1 + l["kn"].float()).expand(self.nkv, -1)])
               for l in self.layers if l["type"] == "attn"]
@@ -443,6 +450,140 @@ class Qwen35Decoder:
         guard.assert_no_spill("qwen35_gguf")
         return self
 
+    @classmethod
+    def from_nvfp4(
+        cls,
+        model_dir: str,
+        max_len: int = 2048,
+        device: str = "cuda",
+        attn: str = "fast",
+        rope: str = "fused",
+        kv_mode: str | None = None,
+        vram_guard: VRAMGuard | None = None,
+    ) -> "Qwen35Decoder":
+        """Load a ModelOpt mixed NVFP4 (MLP / lm_head) + FP8 (attn / linear_attn) Qwen3.5/3.8 checkpoint."""
+        import json
+        from pathlib import Path
+        from safetensors import safe_open
+
+        self = cls.__new__(cls)
+        self.attn_impl, self.rope_impl, self.step_attn = attn, rope, "cudnn"
+        root = Path(model_dir)
+        raw_cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
+        tc = raw_cfg.get("text_config", raw_cfg)
+        self.cfg = tc
+        self.dev = torch.device(device)
+        self.dtype = torch.bfloat16
+        self.max_len = max_len
+        self.kv_mode = kv_mode
+        guard = vram_guard or VRAMGuard(device=self.dev.index or 0)
+        guard.snapshot("qwen35_nvfp4_before")
+
+        self.d = int(tc["hidden_size"])
+        self.eps = float(tc["rms_norm_eps"])
+        self.nh, self.nkv, self.hd = int(tc["num_attention_heads"]), int(tc["num_key_value_heads"]), int(tc["head_dim"])
+        self.lk, self.lv = int(tc["linear_num_key_heads"]), int(tc["linear_num_value_heads"])
+        self.dk, self.dv = int(tc["linear_key_head_dim"]), int(tc["linear_value_head_dim"])
+        self.conv_k = int(tc["linear_conv_kernel_dim"])
+        self.types = ["delta" if t == "linear_attention" else "attn" for t in tc["layer_types"]]
+        n_layers = len(self.types)
+        n_attn = sum(1 for t in self.types if t == "attn")
+        n_delta = n_layers - n_attn
+        conv_dim = 2 * self.lk * self.dk + self.lv * self.dv
+
+        idx_file = root / "model.safetensors.index.json"
+        if idx_file.exists():
+            weight_map = json.loads(idx_file.read_text(encoding="utf-8"))["weight_map"]
+            shard_files = sorted({root / fname for fname in weight_map.values()})
+        else:
+            shard_files = sorted(root.glob("model*.safetensors"))
+        raw: dict[str, torch.Tensor] = {}
+        total_wbytes = 0
+        for sf_path in shard_files:
+            with safe_open(str(sf_path), framework="pt", device=device) as sf:
+                for k in sf.keys():
+                    if k.startswith("model.visual.") or k.startswith("mtp.") or k.endswith(".input_scale"):
+                        continue
+                    t = sf.get_tensor(k)
+                    total_wbytes += t.numel() * t.element_size()
+                    raw[k] = t
+
+        kv_bytes = estimate_kv_bytes(n_attn, self.nkv, self.hd, max_len, mode=kv_mode)
+        delta_bytes = n_delta * (conv_dim * (self.conv_k - 1) * 2 + self.lv * self.dk * self.dv * 4)
+        guard.check_fit(total_wbytes + kv_bytes + delta_bytes + 512 * 1024 * 1024 - total_wbytes, f"Qwen35Decoder.from_nvfp4(max_len={max_len})")
+
+        lm_prefix = "model.language_model." if "model.language_model.embed_tokens.weight" in raw else "model."
+        self.embed = raw.pop(f"{lm_prefix}embed_tokens.weight").to(self.dtype)
+        self.embed_q2 = None
+        self.embed_hdmd = None
+        self.hdmd_signs = {}
+        self.final_norm = raw.pop(f"{lm_prefix}norm.weight").to(self.dtype)
+
+        def take_proj(prefix: str):
+            w = raw.pop(f"{prefix}.weight")
+            s2 = raw.pop(f"{prefix}.weight_scale_2", None)
+            sc = raw.pop(f"{prefix}.weight_scale", None)
+            if s2 is not None:
+                return ("nvfp4", w.contiguous(), sc.contiguous(), s2.float())
+            if sc is not None and w.dtype == torch.float8_e4m3fn:
+                return ("fp8", w.contiguous(), sc.float(), None)
+            return ("dense", w.to(self.dtype).contiguous(), None, None)
+
+        if "lm_head.weight" in raw:
+            self.head_q2 = take_proj("lm_head")
+            self.lm_head = None
+        else:
+            self.head_q2 = None
+            self.lm_head = self.embed
+
+        self.layers, self.slot = [], []
+        count = {"delta": 0, "attn": 0}
+        with torch.no_grad():
+            for i in range(n_layers):
+                t = self.types[i]
+                p = f"{lm_prefix}layers.{i}"
+                L = {
+                    "type": t,
+                    "ln1": raw.pop(f"{p}.input_layernorm.weight").to(self.dtype),
+                    "ln2": raw.pop(f"{p}.post_attention_layernorm.weight").to(self.dtype),
+                    "g": take_proj(f"{p}.mlp.gate_proj"),
+                    "u": take_proj(f"{p}.mlp.up_proj"),
+                    "down": take_proj(f"{p}.mlp.down_proj"),
+                }
+                if t == "delta":
+                    la = f"{p}.linear_attn"
+                    L.update({
+                        "qkv": take_proj(f"{la}.in_proj_qkv"),
+                        "z": take_proj(f"{la}.in_proj_z"),
+                        "out": take_proj(f"{la}.out_proj"),
+                        "b": raw.pop(f"{la}.in_proj_b.weight").to(self.dtype).contiguous(),
+                        "a": raw.pop(f"{la}.in_proj_a.weight").to(self.dtype).contiguous(),
+                        "conv": raw.pop(f"{la}.conv1d.weight").squeeze(1).to(self.dtype).contiguous(),
+                        "A_log": raw.pop(f"{la}.A_log").contiguous(),
+                        "dt_bias": raw.pop(f"{la}.dt_bias").contiguous(),
+                        "norm": raw.pop(f"{la}.norm.weight").to(self.dtype).contiguous(),
+                    })
+                else:
+                    sa = f"{p}.self_attn"
+                    L.update({
+                        "q": take_proj(f"{sa}.q_proj"),
+                        "k": take_proj(f"{sa}.k_proj"),
+                        "v": take_proj(f"{sa}.v_proj"),
+                        "o": take_proj(f"{sa}.o_proj"),
+                        "qn": raw.pop(f"{sa}.q_norm.weight").to(self.dtype),
+                        "kn": raw.pop(f"{sa}.k_norm.weight").to(self.dtype),
+                    })
+                self.layers.append(L)
+                self.slot.append(count[t])
+                count[t] += 1
+        raw.clear()
+        rp = tc.get("rope_parameters") or {}
+        rot = int(self.hd * rp.get("partial_rotary_factor", tc.get("partial_rotary_factor", 1.0)))
+        theta = float(rp.get("rope_theta", tc.get("rope_theta", 10000.0)))
+        self._finish_init(max_len, rot, theta, count)
+        guard.assert_no_spill("qwen35_nvfp4")
+        return self
+
     def _embed(self, ids: torch.Tensor) -> torch.Tensor:
         if self.embed_q2 is not None:
             e = dequant_q2_0_rows(self.embed_q2[0], self.embed_q2[1], ids, dtype=self.dtype)
@@ -457,8 +598,13 @@ class Qwen35Decoder:
 
     @staticmethod
     def _lin(x: torch.Tensor, w, apply_hdmd: bool = True) -> torch.Tensor:
-        if isinstance(w, tuple) and len(w) == 4 and isinstance(w[0], str):
-            kind, qp, d_sc, signs = w
+        if isinstance(w, tuple) and len(w) >= 3 and isinstance(w[0], str):
+            kind = w[0]
+            if kind == "nvfp4":
+                return w4_nvfp4(x, w[1], w[2], w[3])
+            if kind == "fp8":
+                return w8_fp8(x, w[1], w[2])
+            _, qp, d_sc, signs = w
             if apply_hdmd and signs is not None:
                 x = fwht_1024(x, signs, inverse=False)
             if kind == "q2_0":
@@ -555,10 +701,13 @@ class Qwen35Decoder:
     def _mlp(self, i, x):
         L = self.layers[i]
         mlp_hdmd = L.get("mlp_x_hdmd")
+        g_w, u_w = L["g"], L["u"]
+        if isinstance(g_w, tuple) and g_w[0] == "nvfp4" and isinstance(u_w, tuple) and u_w[0] == "nvfp4":
+            return self._lin(w4_nvfp4_swiglu(x, g_w[1], g_w[2], g_w[3], u_w[1], u_w[2], u_w[3]), L["down"])
         xh = self._hdmd(x, mlp_hdmd)
         apply_each = mlp_hdmd is None
-        g = self._lin(xh, L["g"], apply_hdmd=apply_each)
-        u = self._lin(xh, L["u"], apply_hdmd=apply_each)
+        g = self._lin(xh, g_w, apply_hdmd=apply_each)
+        u = self._lin(xh, u_w, apply_hdmd=apply_each)
         if self.fuse and x.shape[0] <= 16:
             return self._lin(fused("_f_silu_mul")(g, u), L["down"])
         return self._lin(F.silu(g) * u, L["down"])
@@ -619,7 +768,14 @@ class Qwen35Decoder:
         apply_each = x_hdmd is None
         mixed = self._lin(xh, L["qkv"], apply_hdmd=apply_each)                        # (T, conv_dim)
         z = self._lin(xh, L["z"], apply_hdmd=apply_each).view(T, self.lv, self.dv)
-        b, a = F.linear(x, L["b"]), F.linear(x, L["a"])
+        if T <= 16 and not prefill and not self.extending:
+            xp = F.pad(x, (0, 0, 0, 16 - T)) if T < 16 else x
+            if "ba" in L:
+                b, a = F.linear(xp, L["ba"])[:T].chunk(2, dim=-1)
+            else:
+                b, a = F.linear(xp, L["b"])[:T], F.linear(xp, L["a"])[:T]
+        else:
+            b, a = F.linear(x, L["b"]), F.linear(x, L["a"])
         if self.fuse and T == 1 and not prefill and not self.extending:
             nc, S2, on = fused("_f_delta_step")(self.conv_state[j], mixed, L["conv"], self.rec_state[j][0], b, a, L["A_log"],
                                                 L["dt_bias"], z, L["norm"], self.eps, self.lk, self.dk, self.lv, self.dv)

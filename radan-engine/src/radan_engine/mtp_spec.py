@@ -35,19 +35,36 @@ class MTPLayer:
         search; follow-up H2). draft_window > 0 enables O(1) Sink+Window sparse KV via KVStore."""
         self.dec = dec
         self.head_w4 = None
-        self.use_dec_head = False
+        self.use_dec_head = head == "dec" or getattr(dec, "lm_head", None) is None
         self.draft_window = draft_window
         self.draft_sink = draft_sink
         self.kv_mode = kv_mode
         w = {}
-        with safe_open(str(Path(path) / "model_mtp.safetensors"), framework="pt", device=str(dec.dev)) as st:
-            for k in st.keys():
-                w[k[len("mtp."):]] = st.get_tensor(k).to(dec.dtype)
+        root = Path(path)
+        mtp_file = root / "model_mtp.safetensors"
+        if mtp_file.exists():
+            with safe_open(str(mtp_file), framework="pt", device=str(dec.dev)) as st:
+                for k in st.keys():
+                    w[k[len("mtp."):]] = st.get_tensor(k).to(dec.dtype)
+        else:
+            import json
+
+            idx_file = root / "model.safetensors.index.json"
+            if idx_file.exists():
+                wmap = json.loads(idx_file.read_text(encoding="utf-8"))["weight_map"]
+                shards = sorted({root / v for k, v in wmap.items() if k.startswith("mtp.")})
+            else:
+                shards = sorted(root.glob("model*.safetensors"))
+            for sf_path in shards:
+                with safe_open(str(sf_path), framework="pt", device=str(dec.dev)) as st:
+                    for k in st.keys():
+                        if k.startswith("mtp."):
+                            w[k[len("mtp."):]] = st.get_tensor(k).to(dec.dtype)
         self.w = w
         self.k_cache = self.v_cache = None
         self.kv = None
         self.ensure_len()
-        if head == "int4":
+        if head == "int4" and not self.use_dec_head:
             from radan_engine.decode import int4_pack_chunked
             self.head_w4 = int4_pack_chunked(dec.lm_head, 32, clip=True)
 

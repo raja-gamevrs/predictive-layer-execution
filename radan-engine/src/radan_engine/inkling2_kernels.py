@@ -687,6 +687,137 @@ def inkling_full_kvstore_attn(
 
 
 # --------------------------------------------------------------------------------------------------
+# 3b. Fused TensorCore FlashPrefill Attention (Relative Bias + Zero-Value Sink)
+# --------------------------------------------------------------------------------------------------
+
+@triton.jit
+def _inkling_prefill_attn_kernel(
+    q_ptr, k_ptr, v_ptr, rel_ptr, sink_ptr, out_ptr,
+    M, Klen, pos_start, ring_cap, window, rel_dim, scale,
+    H: tl.constexpr, HKV: tl.constexpr, G: tl.constexpr, HEAD_DIM: tl.constexpr,
+    HAS_REL: tl.constexpr, IS_SLIDING: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    kv_h = pid_h // G
+
+    rm = pid_m * BM + tl.arange(0, BM)
+    rmask = rm < M
+    rm_safe = tl.where(rmask, rm, 0)
+    offs_d = tl.arange(0, HEAD_DIM)
+    q_pos = pos_start + rm
+
+    q_blk = tl.load(
+        q_ptr + (rm_safe[:, None] * H + pid_h) * HEAD_DIM + offs_d[None, :],
+        mask=rmask[:, None],
+        other=0.0,
+    ).to(tl.bfloat16)
+    sink_m = tl.load(sink_ptr + rm_safe * H + pid_h, mask=rmask, other=0.0).to(tl.float32)
+
+    m_i = sink_m
+    l_i = tl.full((BM,), 1.0, dtype=tl.float32)
+    acc = tl.zeros((BM, HEAD_DIM), dtype=tl.float32)
+
+    if IS_SLIDING:
+        k_lo = tl.maximum(0, pos_start + pid_m * BM - window + 1)
+    else:
+        k_lo = 0
+    k_hi = tl.minimum(Klen, pos_start + (pid_m + 1) * BM)
+
+    offs_bn = tl.arange(0, BN)
+    for k0 in range(k_lo, k_hi, BN):
+        k_pos = k0 + offs_bn
+        kmask = k_pos < k_hi
+        k_safe = tl.where(kmask, k_pos, 0)
+        slot = (k_safe % ring_cap) if IS_SLIDING else k_safe
+        k_blk = tl.load(
+            k_ptr + (slot[:, None] * HKV + kv_h) * HEAD_DIM + offs_d[None, :],
+            mask=kmask[:, None],
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.bfloat16)
+        v_blk = tl.load(
+            v_ptr + (slot[:, None] * HKV + kv_h) * HEAD_DIM + offs_d[None, :],
+            mask=kmask[:, None],
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.bfloat16)
+
+        qk = tl.dot(q_blk, tl.trans(k_blk)) * scale
+        dist = q_pos[:, None] - k_pos[None, :]
+        if IS_SLIDING:
+            valid = kmask[None, :] & (dist >= 0) & (dist < window)
+        else:
+            valid = kmask[None, :] & (dist >= 0)
+
+        if HAS_REL:
+            rb_valid = valid & (dist < rel_dim)
+            rb_off = (rm_safe[:, None] * H + pid_h) * rel_dim + tl.where(rb_valid, dist, 0)
+            rb = tl.load(rel_ptr + rb_off, mask=rmask[:, None] & rb_valid, other=0.0).to(tl.float32)
+            qk = qk + tl.where(rb_valid, rb, 0.0)
+
+        qk = tl.where(valid, qk, -1.0e38)
+        m_new = tl.maximum(m_i, tl.max(qk, axis=1))
+        alpha = tl.exp(m_i - m_new)
+        p = tl.where(valid, tl.exp(qk - m_new[:, None]), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_blk)
+        m_i = m_new
+
+    out_blk = (acc / l_i[:, None]).to(tl.bfloat16)
+    tl.store(out_ptr + (rm[:, None] * H + pid_h) * HEAD_DIM + offs_d[None, :], out_blk, mask=rmask[:, None])
+
+
+def inkling_prefill_full_attn(
+    q: torch.Tensor,
+    k_all: torch.Tensor,
+    v_all: torch.Tensor,
+    rel_logits: torch.Tensor,
+    sink: torch.Tensor,
+    pos_start: int,
+) -> torch.Tensor:
+    """Fused FlashPrefill causal attention with per-query relative bias and zero-value sink."""
+    M, H, HD = q.shape
+    Klen, HKV, _ = k_all.shape
+    rel_dim = rel_logits.shape[-1]
+    out = torch.empty((M, H, HD), device=q.device, dtype=torch.bfloat16)
+    bm = 64
+    _inkling_prefill_attn_kernel[(triton.cdiv(M, bm), H)](
+        q.contiguous(), k_all.contiguous(), v_all.contiguous(), rel_logits.contiguous(), sink.contiguous(), out,
+        M, Klen, int(pos_start), 1, 0, rel_dim, HD ** -0.5,
+        H=H, HKV=HKV, G=H // HKV, HEAD_DIM=HD, HAS_REL=rel_dim > 0, IS_SLIDING=False,
+        BM=bm, BN=64, num_warps=4, num_stages=2,
+    )
+    return out
+
+
+def inkling_prefill_sliding_attn(
+    q: torch.Tensor,
+    rk: torch.Tensor,
+    rv: torch.Tensor,
+    rel_logits: torch.Tensor,
+    sink: torch.Tensor,
+    pos_start: int,
+    window: int,
+) -> torch.Tensor:
+    """Fused FlashPrefill ring-buffered sliding-window attention with relative bias and zero-value sink."""
+    M, H, HD = q.shape
+    ring_cap, HKV, _ = rk.shape
+    rel_dim = rel_logits.shape[-1]
+    eff_win = min(window, rel_dim) if rel_dim > 0 else window
+    out = torch.empty((M, H, HD), device=q.device, dtype=torch.bfloat16)
+    bm = 64
+    _inkling_prefill_attn_kernel[(triton.cdiv(M, bm), H)](
+        q.contiguous(), rk.contiguous(), rv.contiguous(), rel_logits.contiguous(), sink.contiguous(), out,
+        M, int(pos_start) + M, int(pos_start), ring_cap, eff_win, rel_dim, HD ** -0.5,
+        H=H, HKV=HKV, G=H // HKV, HEAD_DIM=HD, HAS_REL=rel_dim > 0, IS_SLIDING=True,
+        BM=bm, BN=64, num_warps=4, num_stages=2,
+    )
+    return out
+
+
+# --------------------------------------------------------------------------------------------------
 # 4. DSpark Draft Attention (Joint [Window/Full/Sink+Window Context, Bidirectional Block])
 # --------------------------------------------------------------------------------------------------
 
