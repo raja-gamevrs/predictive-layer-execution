@@ -15,6 +15,7 @@ def test_version_and_exports():
     ({"model_type": "llama"}, "qwen3"),
     ({"model_type": "gemma4_unified", "text_config": {"model_type": "gemma4_unified_text"}}, "gemma"),
     ({"model_type": "qwen3_5"}, "qwen35"),
+    ({"model_type": "inkling2_loop"}, "inkling2"),
 ])
 def test_family(cfg, family):
     assert _family(cfg) == family
@@ -22,7 +23,7 @@ def test_family(cfg, family):
 
 def test_unsupported_family():
     with pytest.raises(ValueError):
-        _family({"model_type": "inkling2_loop"})
+        _family({"model_type": "unknown_arch"})
 
 
 def test_packed_detection():

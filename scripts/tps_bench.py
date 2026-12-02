@@ -25,10 +25,11 @@ from lever_bench import ev_ms, mode, spec_loop  # noqa: E402
 from ple.data import wikitext_chunks  # noqa: E402
 from ple.gemma4_decode import make_decoder  # noqa: E402
 from ple.model_loader import load, load_config, run_name  # noqa: E402
+from radan_engine.vram import VRAMBudgetError, VRAMGuard, estimate_kv_bytes, vram_stats  # noqa: E402
 
 
 def oom(e):
-    return isinstance(e, torch.OutOfMemoryError) or "out of memory" in str(e).lower()
+    return isinstance(e, (torch.OutOfMemoryError, VRAMBudgetError)) or "out of memory" in str(e).lower()
 
 
 def main():
@@ -49,8 +50,11 @@ def main():
     ap.add_argument("--kv-mode", choices=["bf16", "int8", "int4"], help="follow-up L: KVStore cache + Triton decode attention")
     ap.add_argument("--mtp-head", choices=["bf16", "int4"], default="bf16", help="MTP draft's LM head (follow-up H2: int4 copy)")
     ap.add_argument("--prefill-chunk", type=int, default=2048, help="rows per prefill chunk (smaller: less attention memory)")
+    ap.add_argument("--vram-ceiling", type=float, default=30.0, help="dedicated VRAM ceiling in GiB (prevents WDDM RAM spill)")
     ap.add_argument("--out", default="results/processed/decode_levers")
     args = ap.parse_args()
+    guard = VRAMGuard(ceiling_gb=args.vram_ceiling)
+    guard.snapshot("bench_start")
     cfg = load_config(args.config)
     model, tok = load(cfg)
     slack = 64 + 8 * (args.k + 1)
@@ -79,17 +83,27 @@ def main():
             yarn = (4.0, args.yarn_native) if args.yarn_native and need > args.yarn_native else None
             row = {"context": Cn, "prompt_len": C, "yarn": yarn}
             try:
+                if hasattr(dec, "count") and isinstance(dec.count, dict) and "full" in dec.count:
+                    n_l, (hd, nkv) = dec.count["full"], dec.geom["full"]
+                else:
+                    n_l = getattr(dec, "n_attn", len(getattr(dec, "layers", [])))
+                    nkv, hd = getattr(dec, "nkv", 1), getattr(dec, "hd", 128)
+                kv_m = getattr(dec, "kv_mode", None)
+                extra_kv = max(0, estimate_kv_bytes(n_l, nkv, hd, need, kv_m) - estimate_kv_bytes(n_l, nkv, hd, dec.max_len, kv_m))
+                guard.check_fit(extra_kv, label=f"C={Cn}")
+                torch.cuda.reset_peak_memory_stats(dec.dev)
                 dec.set_max_len(need, yarn=yarn) if yarn is not None else dec.set_max_len(need)
                 pr = wikitext_chunks(tok, "train", C, 1, skip=math.ceil(1228800 / C))[0].to(dec.dev)
                 mode(dec, "fast", "fused")
                 first = int(dec.prefill_chunked(pr, chunk=args.prefill_chunk)[-1].argmax())
                 snap = dec.snapshot()
+                guard.assert_no_spill(f"prefill_C={Cn}", quiet=True)
             except Exception as e:  # noqa: BLE001
                 if not oom(e):
                     raise
-                row["error"] = "does not fit (prefill / cache)"
+                row["error"] = f"does not fit ({e})" if isinstance(e, VRAMBudgetError) else "does not fit (prefill / cache)"
                 res["rows"].append(row)
-                print(f"C={Cn}: does not fit", flush=True)
+                print(f"C={Cn}: {row['error']}", flush=True)
                 torch.cuda.empty_cache()
                 continue
             if args.check and Cn == args.contexts[0]:
@@ -242,9 +256,12 @@ def main():
                 finally:
                     dec.compile_step(False)
                 torch.cuda.empty_cache()
+            st_vram = vram_stats()
+            row["peak_vram_gb"] = round(torch.cuda.max_memory_allocated(dec.dev) / (1024 ** 3), 3)
+            row["free_vram_gb"] = round(st_vram["free_gb"], 3)
             res["rows"].append(row)
             print(f"C={Cn}: " + "  ".join(f"{k} {v:.1f}" if isinstance(v, float) else f"{k} {v}" for k, v in row.items()
-                                         if k.endswith(("tps", "accept", "error"))), flush=True)
+                                         if k.endswith(("tps", "accept", "error", "vram_gb"))), flush=True)
             path.write_text(json.dumps(res, indent=2), encoding="utf-8")
     print("wrote", path)
 

@@ -1,0 +1,87 @@
+{
+  "model": "RedHatAI/Qwen3.8-27B-INT4",
+  "revision": "71dface38d4cbfa34121f1d446d4a0fa1025f13c",
+  "args": {
+    "config": "configs/qwen38_27b_int4.yaml",
+    "context": 131072,
+    "kv_modes": [
+      "int8",
+      "int4"
+    ],
+    "draft_window": 2048,
+    "draft_sink": 64,
+    "mtp_kv": "int8",
+    "mtp_head": "int4",
+    "n": 256,
+    "reps": 2,
+    "prefill_chunk": 1024,
+    "vram_ceiling": 30.0,
+    "out": "results/processed/decode_levers/qwen38_128k_tree.json"
+  },
+  "rows": [
+    {
+      "context": 131072,
+      "prompt_len": 130752,
+      "kv_mode": "int8",
+      "l12c_ms": 17.469064031862743,
+      "l12c_tps": 57.24405143721767,
+      "mtp4_win_ms": 10.31726786691391,
+      "mtp4_win_tps": 96.92488485317566,
+      "mtp4_win_accept": 0.47191011235955055,
+      "adaptive_win_ms": 10.724478315013325,
+      "adaptive_win_tps": 93.24462884130112,
+      "adaptive_win_accept": 0.5555555555555556,
+      "adaptive_rounds_by_k": {
+        "0": 32,
+        "2": 12,
+        "3": 10,
+        "4": 54
+      },
+      "adaptive_cost_ms": {
+        "0": 17.038,
+        "2": 23.923,
+        "3": 27.012,
+        "4": 29.851
+      },
+      "tree7_win_ms": 14.113228527024562,
+      "tree7_win_tps": 70.85550964367656,
+      "tree7_win_tpr": 2.8555555555555556,
+      "tree7_win_accept": 0.6185185185185185,
+      "peak_vram_gb": 25.079,
+      "used_vram_gb": 28.085,
+      "free_vram_gb": 3.731
+    },
+    {
+      "context": 131072,
+      "prompt_len": 130752,
+      "kv_mode": "int4",
+      "l12c_ms": 16.737947112438725,
+      "l12c_tps": 59.7444831963207,
+      "mtp4_win_ms": 10.23702621459961,
+      "mtp4_win_tps": 97.68461846603877,
+      "mtp4_win_accept": 0.46111111111111114,
+      "adaptive_win_ms": 10.00508165359497,
+      "adaptive_win_tps": 99.94920927413776,
+      "adaptive_win_accept": 0.5602836879432624,
+      "adaptive_rounds_by_k": {
+        "0": 16,
+        "2": 14,
+        "3": 18,
+        "4": 50
+      },
+      "adaptive_cost_ms": {
+        "0": 16.434,
+        "2": 23.164,
+        "3": 26.086,
+        "4": 28.756
+      },
+      "tree7_win_ms": 13.243375778198242,
+      "tree7_win_tps": 75.50944840259224,
+      "tree7_win_tpr": 2.9767441860465116,
+      "tree7_win_accept": 0.6589147286821705,
+      "peak_vram_gb": 24.547,
+      "used_vram_gb": 26.251,
+      "free_vram_gb": 5.565
+    }
+  ]
+}

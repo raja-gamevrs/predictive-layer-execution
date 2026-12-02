@@ -8,5 +8,6 @@ or its MTP layer), every token checked by the full model, so the output is the m
 __version__ = "0.1.0"
 
 from radan_engine.engine import Engine, Generation  # noqa: E402,F401
+from radan_engine.vram import VRAMBudgetError, VRAMGuard, vram_stats  # noqa: E402,F401
 
-__all__ = ["Engine", "Generation", "__version__"]
+__all__ = ["Engine", "Generation", "VRAMBudgetError", "VRAMGuard", "vram_stats", "__version__"]

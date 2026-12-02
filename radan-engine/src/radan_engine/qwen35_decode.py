@@ -29,6 +29,9 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from radan_engine.decode import SpecPlan, int4_linear, int4_pack_codes
 from radan_engine.gemma4_decode import bmm_attention
+from radan_engine.gguf_loader import GGML_Q2_0, GGML_Q4_0, GGUFFile
+from radan_engine.kernels import dequant_q2_0_rows, fwht_1024, w2_bonsai, w4_q40
+from radan_engine.vram import VRAMGuard, estimate_kv_bytes
 
 
 # ---- fused helpers (follow-up F3a): pure functions, compiled once; caches and states are written outside
@@ -107,6 +110,39 @@ def _f_delta_verify(conv_state, mixed, conv_w, S, b, a, A_log, dt_bias, z, norm_
     return full[None], torch.stack(hist), on.to(mixed.dtype).reshape(T, lv * dv)
 
 
+def _f_delta_verify_tree(conv_state, mixed, conv_w, S0, b, a, A_log, dt_bias, z, norm_w,
+                         eps: float, lk: int, dk: int, lv: int, dv: int,
+                         win_idx: torch.Tensor, parents: tuple[int, ...]):
+    """Tree-topology Gated DeltaNet verification pass (T <= 16 nodes in topological order)."""
+    T, C = len(parents), conv_w.shape[0]
+    full = torch.cat([conv_state[0], mixed.t()], -1).to(conv_w.dtype)                 # (C, K - 1 + T)
+    gathered = full.index_select(1, win_idx.view(-1)).view(C, T, conv_w.shape[-1]).float()
+    conv = F.silu((gathered * conv_w[:, None, :].float()).sum(-1)).to(mixed.dtype).t()
+    q, k, v = conv.split([lk * dk, lk * dk, lv * dv], -1)
+    r = lv // lk
+    qa = q.reshape(T, lk, dk).repeat_interleave(r, 1).float()
+    ka = k.reshape(T, lk, dk).repeat_interleave(r, 1).float()
+    qa = qa * torch.rsqrt((qa * qa).sum(-1, keepdim=True) + 1e-6) / (dk ** 0.5)
+    ka = ka * torch.rsqrt((ka * ka).sum(-1, keepdim=True) + 1e-6)
+    beta = b.sigmoid().float()
+    g = -A_log.float().exp() * F.softplus(a.float() + dt_bias)
+    vf = v.reshape(T, lv, dv).float()
+    hist, outs = [], []
+    for t in range(T):
+        p = parents[t]
+        S_prev = S0 if p < 0 else hist[p]
+        S = S_prev * g[t].exp()[:, None, None]
+        delta = (vf[t] - (S * ka[t][..., None]).sum(-2)) * beta[t][:, None]
+        S = S + ka[t][..., None] * delta[:, None, :]
+        hist.append(S)
+        outs.append((S * qa[t][..., None]).sum(-2))
+    o = torch.stack(outs).to(mixed.dtype)
+    of = o.reshape(-1, dv).float()
+    on = (of * torch.rsqrt(of.pow(2).mean(-1, keepdim=True) + eps)).to(mixed.dtype)
+    on = (norm_w * on) * F.silu(z.reshape(-1, dv).float())
+    return full[None], torch.stack(hist), on.to(mixed.dtype).reshape(T, lv * dv)
+
+
 def _f_qk_rope(q, k, qn, kn, cos, sin, rot: int, eps: float):
     def rope(x):
         r, pz = x[..., :rot], x[..., rot:]
@@ -149,6 +185,7 @@ class Qwen35Decoder:
         cfg = hf_model.config.get_text_config()
         lm = hf_model.model.language_model if hasattr(hf_model.model, "language_model") else hf_model.model
         self.cfg = cfg
+        self.d = cfg.hidden_size
         self.eps = cfg.rms_norm_eps
         self.dev, self.dtype, self.max_len = hf_model.device, torch.bfloat16, max_len
         self.nh, self.nkv, self.hd = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
@@ -156,8 +193,12 @@ class Qwen35Decoder:
         self.dk, self.dv = cfg.linear_key_head_dim, cfg.linear_value_head_dim
         self.conv_k = cfg.linear_conv_kernel_dim
         self.embed = lm.embed_tokens.weight
+        self.embed_q2 = None
+        self.embed_hdmd = None
         self.final_norm = lm.norm.weight
         self.lm_head = hf_model.lm_head.weight
+        self.head_q2 = None
+        self.hdmd_signs = {}
         self.types = ["delta" if t == "linear_attention" else "attn" for t in cfg.layer_types]
         self.layers, self.slot = [], []
         count = {"delta": 0, "attn": 0}
@@ -188,9 +229,14 @@ class Qwen35Decoder:
                 count[t] += 1
                 torch.cuda.empty_cache()
         rp = cfg.rope_parameters
-        self.rot = int(self.hd * rp.get("partial_rotary_factor", 1.0))
-        self.theta = rp["rope_theta"]
+        rot = int(self.hd * rp.get("partial_rotary_factor", 1.0))
+        self._finish_init(max_len, rot, float(rp["rope_theta"]), count)
+
+    def _finish_init(self, max_len: int, rot: int, theta: float, count: dict[str, int]):
+        self.rot = rot
+        self.theta = theta
         self.n_attn = count["attn"]
+        self.n_delta = count["delta"]
         # fused q/k norm weights (L1): per attention layer, (nh + nkv, hd) of (1 + norm weight)
         ws = [torch.cat([(1 + l["qn"].float()).expand(self.nh, -1), (1 + l["kn"].float()).expand(self.nkv, -1)])
               for l in self.layers if l["type"] == "attn"]
@@ -199,13 +245,233 @@ class Qwen35Decoder:
         conv_dim = 2 * self.lk * self.dk + self.lv * self.dv
         self.conv_state = torch.zeros(count["delta"], 1, conv_dim, self.conv_k - 1, device=self.dev, dtype=self.dtype)
         self.rec_state = torch.zeros(count["delta"], 1, self.lv, self.dk, self.dv, device=self.dev, dtype=torch.float32)
-        self.n_delta = count["delta"]
         self.verify_rows = 0          # > 0 after enable_verify(rows): multi-row steps keep per-row states (follow-up H)
         self.extending = False        # prefill_chunked: multi-row chunks continue the recurrent / conv state (follow-up I)
         self.fuse = False             # F3a: fused helpers for one-token steps (compile_step)
         self.last_hidden = None       # pre-final-norm hidden states of the last forward (T, d)
         self.w4, self.w4_head, self.draft_vocab = None, None, None
+        self.eos_ids: tuple[int, ...] = ()
+        self._eos_idx: torch.Tensor | None = None
         self.plan = SpecPlan()
+
+    def set_eos_mask(self, eos_ids: tuple[int, ...] = ()):
+        """Mask token IDs during greedy selection (e.g. matching llama-server ignore_eos=True)."""
+        self.eos_ids = tuple(int(e) for e in eos_ids)
+        self._eos_idx = torch.tensor(self.eos_ids, device=self.dev, dtype=torch.long) if self.eos_ids else None
+
+    @classmethod
+    def from_gguf(
+        cls,
+        gguf_path: str,
+        max_len: int = 2048,
+        device: str = "cuda",
+        attn: str = "fast",
+        rope: str = "ref",
+        kv_mode: str | None = None,
+        vram_guard: VRAMGuard | None = None,
+    ) -> "Qwen35Decoder":
+        """Load a Qwen3.5 / Ternary Bonsai 2.5 GGUF checkpoint (Q2_0 + prism.hadamard)."""
+        self = cls.__new__(cls)
+        self.attn_impl, self.rope_impl, self.step_attn = attn, rope, "cudnn"
+        self.cfg = None
+        self.dev = torch.device(device)
+        self.dtype = torch.bfloat16
+        self.max_len = max_len
+        self.kv_mode = kv_mode
+        guard = vram_guard or VRAMGuard(device=self.dev.index or 0)
+        guard.snapshot("qwen35_gguf_before")
+
+        with GGUFFile(gguf_path) as gf:
+            m = gf.meta
+            self.d = int(m["qwen35.embedding_length"])
+            self.eps = float(m["qwen35.attention.layer_norm_rms_epsilon"])
+            self.nh = int(m["qwen35.attention.head_count"])
+            self.nkv = int(m["qwen35.attention.head_count_kv"])
+            self.hd = int(m["qwen35.attention.key_length"])
+            self.lk = int(m["qwen35.ssm.group_count"])
+            self.lv = int(m["qwen35.ssm.time_step_rank"])
+            self.dk = int(m["qwen35.ssm.state_size"])
+            self.dv = int(m["qwen35.ssm.inner_size"]) // self.lv
+            self.conv_k = int(m["qwen35.ssm.conv_kernel"])
+            rot = int(m["qwen35.rope.dimension_count"])
+            theta = float(m["qwen35.rope.freq_base"])
+            full_iv = int(m.get("qwen35.full_attention_interval", 4))
+            n_nextn = int(m.get("qwen35.nextn_predict_layers", 0))
+            n_layers = int(m["qwen35.block_count"]) - n_nextn
+            self.types = ["attn" if (i + 1) % full_iv == 0 else "delta" for i in range(n_layers)]
+            n_attn = sum(1 for t in self.types if t == "attn")
+            n_delta = n_layers - n_attn
+            conv_dim = 2 * self.lk * self.dk + self.lv * self.dv
+
+            trunk_bytes = sum(
+                info.nbytes for k, info in gf.tensors.items()
+                if not any(k.startswith(f"blk.{n_layers + j}.") for j in range(max(n_nextn, 1)))
+            )
+            kv_bytes = estimate_kv_bytes(n_attn, self.nkv, self.hd, max_len, mode=kv_mode)
+            delta_bytes = n_delta * (conv_dim * (self.conv_k - 1) * 2 + self.lv * self.dk * self.dv * 4)
+            guard.check_fit(trunk_bytes + kv_bytes + delta_bytes + 512 * 1024 * 1024, f"Qwen35Decoder.from_gguf(max_len={max_len})")
+
+            # Hadamard signs (prism.hadamard.*)
+            self.hdmd_signs = {}
+            hdmd_names = set(m.get("prism.hadamard.weight_names", []))
+            hdmd_inv = set(m.get("prism.hadamard.inverse_weight_names", []))
+            if hdmd_names or hdmd_inv:
+                assert int(m.get("prism.hadamard.block_size", 1024)) == 1024, "only block_size=1024 is supported"
+                widths = [int(w) for w in m["prism.hadamard.sign_widths"]]
+                vals = m["prism.hadamard.sign_values"]
+                off = 0
+                for w in widths:
+                    self.hdmd_signs[w] = torch.tensor(vals[off:off + w], device=self.dev, dtype=torch.float32)
+                    off += w
+
+            # GDN V-head untiling permutation: (nvk, nk) -> (nk, nvk)
+            r = self.lv // self.lk
+            idx_v = torch.arange(self.lv, device=self.dev).view(r, self.lk).t().reshape(-1)
+            idx_vd = (idx_v[:, None] * self.dv + torch.arange(self.dv, device=self.dev)[None, :]).reshape(-1)
+
+            def load_proj(name: str, row_perm: torch.Tensor | None = None, slice_off: int = 0):
+                info = gf.tensors[name]
+                signs = self.hdmd_signs.get(info.shape[1]) if name in hdmd_names else None
+                if info.ggml_type == GGML_Q2_0:
+                    qp, d_sc = gf.load_q2_0(name, device=self.dev)
+                    if row_perm is not None:
+                        if slice_off == 0:
+                            qp, d_sc = qp[row_perm].contiguous(), d_sc[row_perm].contiguous()
+                        else:
+                            qp[slice_off:] = qp[slice_off + row_perm]
+                            d_sc[slice_off:] = d_sc[slice_off + row_perm]
+                    return ("q2_0", qp, d_sc, signs)
+                if info.ggml_type == GGML_Q4_0:
+                    qp, d_sc = gf.load_q4_0(name, device=self.dev)
+                    if row_perm is not None:
+                        if slice_off == 0:
+                            qp, d_sc = qp[row_perm].contiguous(), d_sc[row_perm].contiguous()
+                        else:
+                            qp[slice_off:] = qp[slice_off + row_perm]
+                            d_sc[slice_off:] = d_sc[slice_off + row_perm]
+                    return ("q4_0", qp, d_sc, signs)
+                w = gf.read_tensor(name, device=self.dev, dtype=self.dtype)
+                if row_perm is not None:
+                    if slice_off == 0:
+                        w = w[row_perm].contiguous()
+                    else:
+                        w[slice_off:] = w[slice_off + row_perm]
+                return ("dense", w, None, signs)
+
+            def load_norm(name: str) -> torch.Tensor:
+                # llama.cpp stores (1 + w) directly; subtract 1.0 to match _zc_norm
+                return (gf.read_tensor(name, device=self.dev, dtype=torch.float32) - 1.0).to(self.dtype)
+
+            emb_info = gf.tensors["token_embd.weight"]
+            if emb_info.ggml_type == GGML_Q2_0:
+                self.embed_q2 = gf.load_q2_0("token_embd.weight", device=self.dev)
+                self.embed = None
+            else:
+                self.embed_q2 = None
+                self.embed = gf.read_tensor("token_embd.weight", device=self.dev, dtype=self.dtype)
+            self.embed_hdmd = self.hdmd_signs.get(self.d) if "token_embd.weight" in hdmd_inv else None
+            self.final_norm = load_norm("output_norm.weight")
+
+            out_name = "output.weight" if "output.weight" in gf else "token_embd.weight"
+            head_proj = load_proj(out_name)
+            if head_proj[0] == "dense" and head_proj[3] is None:
+                self.lm_head = head_proj[1]
+                self.head_q2 = None
+            else:
+                self.lm_head = None
+                self.head_q2 = head_proj
+
+            self.layers, self.slot = [], []
+            count = {"delta": 0, "attn": 0}
+            qkv_v_off = 2 * self.lk * self.dk
+            with torch.no_grad():
+                for i in range(n_layers):
+                    t = self.types[i]
+                    p = f"blk.{i}"
+                    g = load_proj(f"{p}.ffn_gate.weight")
+                    u = load_proj(f"{p}.ffn_up.weight")
+                    down = load_proj(f"{p}.ffn_down.weight")
+                    L = {
+                        "type": t,
+                        "ln1": load_norm(f"{p}.attn_norm.weight"),
+                        "ln2": load_norm(f"{p}.post_attention_norm.weight"),
+                        "g": g,
+                        "u": u,
+                        "down": down,
+                        "mlp_x_hdmd": g[3] if (g[3] is u[3]) else None,
+                    }
+                    if t == "delta":
+                        qkv = load_proj(f"{p}.attn_qkv.weight", row_perm=idx_vd, slice_off=qkv_v_off)
+                        z = load_proj(f"{p}.attn_gate.weight", row_perm=idx_vd)
+                        conv = gf.read_tensor(f"{p}.ssm_conv1d.weight", device=self.dev, dtype=self.dtype)
+                        conv[qkv_v_off:] = conv[qkv_v_off + idx_vd]
+                        b = gf.read_tensor(f"{p}.ssm_beta.weight", device=self.dev, dtype=self.dtype)[idx_v].contiguous()
+                        a = gf.read_tensor(f"{p}.ssm_alpha.weight", device=self.dev, dtype=self.dtype)[idx_v].contiguous()
+                        ssm_a = gf.read_tensor(f"{p}.ssm_a", device=self.dev, dtype=torch.float32)[idx_v]
+                        A_log = torch.log(-ssm_a.clamp_max(-1e-30)).contiguous()
+                        dt_bias = gf.read_tensor(f"{p}.ssm_dt.bias", device=self.dev, dtype=torch.float32)[idx_v].contiguous()
+                        L.update({
+                            "qkv": qkv,
+                            "z": z,
+                            "out": load_proj(f"{p}.ssm_out.weight"),
+                            "b": b,
+                            "a": a,
+                            "conv": conv,
+                            "A_log": A_log,
+                            "dt_bias": dt_bias,
+                            "norm": gf.read_tensor(f"{p}.ssm_norm.weight", device=self.dev, dtype=self.dtype),
+                            "x_hdmd": qkv[3] if (qkv[3] is z[3]) else None,
+                        })
+                    else:
+                        q = load_proj(f"{p}.attn_q.weight")
+                        k = load_proj(f"{p}.attn_k.weight")
+                        v = load_proj(f"{p}.attn_v.weight")
+                        L.update({
+                            "q": q,
+                            "k": k,
+                            "v": v,
+                            "o": load_proj(f"{p}.attn_output.weight"),
+                            "qn": load_norm(f"{p}.attn_q_norm.weight"),
+                            "kn": load_norm(f"{p}.attn_k_norm.weight"),
+                            "x_hdmd": q[3] if (q[3] is k[3] and k[3] is v[3]) else None,
+                        })
+                    self.layers.append(L)
+                    self.slot.append(count[t])
+                    count[t] += 1
+
+        self._finish_init(max_len, rot, theta, count)
+        guard.assert_no_spill("qwen35_gguf")
+        return self
+
+    def _embed(self, ids: torch.Tensor) -> torch.Tensor:
+        if self.embed_q2 is not None:
+            e = dequant_q2_0_rows(self.embed_q2[0], self.embed_q2[1], ids, dtype=self.dtype)
+            if self.embed_hdmd is not None:
+                return fwht_1024(e, self.embed_hdmd, inverse=True)
+            return e
+        return self.embed[ids]
+
+    @staticmethod
+    def _hdmd(x: torch.Tensor, signs: torch.Tensor | None) -> torch.Tensor:
+        return fwht_1024(x, signs, inverse=False) if signs is not None else x
+
+    @staticmethod
+    def _lin(x: torch.Tensor, w, apply_hdmd: bool = True) -> torch.Tensor:
+        if isinstance(w, tuple) and len(w) == 4 and isinstance(w[0], str):
+            kind, qp, d_sc, signs = w
+            if apply_hdmd and signs is not None:
+                x = fwht_1024(x, signs, inverse=False)
+            if kind == "q2_0":
+                return w2_bonsai(x, qp, d_sc)
+            if kind == "q4_0":
+                return w4_q40(x, qp, d_sc)
+            return F.linear(x, qp)
+        return int4_linear(x, w)
+
+    def _head(self, x: torch.Tensor) -> torch.Tensor:
+        if self.head_q2 is not None:
+            return self._lin(x, self.head_q2)
+        return F.linear(x, self.lm_head)
 
     def set_max_len(self, max_len: int):
         """(Re)allocate the attention layers' KV cache and the RoPE tables for max_len positions."""
@@ -244,14 +510,20 @@ class Qwen35Decoder:
         keep, ar = [], torch.arange(self.max_len, device=self.dev)
         self.extending = True
         try:
+            first_kept = T - logits_rows
             for s0 in range(0, T, chunk):
-                pos = torch.arange(start + s0, start + min(T, s0 + chunk), device=self.dev)
+                s1 = min(T, s0 + chunk)
+                pos = torch.arange(start + s0, start + s1, device=self.dev)
                 mask = torch.where(ar[None, :] <= pos[:, None], 0.0, float("-inf")).to(self.dtype)[None, None]
-                lg = self.forward(ids[s0:s0 + chunk], pos, mask)
-                first_kept = T - logits_rows
-                if s0 + lg.shape[0] > first_kept:
+                if s1 <= first_kept:
+                    self.forward(ids[s0:s1], pos, mask, return_logits=False)
+                elif logits_rows == 1 and s1 == T:
+                    keep.append(self.forward(ids[s0:s1], pos, mask, return_logits="last"))
+                else:
+                    lg = self.forward(ids[s0:s1], pos, mask)
                     keep.append(lg[max(0, first_kept - s0):])
-                del lg, mask
+                    del lg
+                del mask
         finally:
             self.extending = False
         return torch.cat(keep)
@@ -282,18 +554,26 @@ class Qwen35Decoder:
 
     def _mlp(self, i, x):
         L = self.layers[i]
+        mlp_hdmd = L.get("mlp_x_hdmd")
+        xh = self._hdmd(x, mlp_hdmd)
+        apply_each = mlp_hdmd is None
+        g = self._lin(xh, L["g"], apply_hdmd=apply_each)
+        u = self._lin(xh, L["u"], apply_hdmd=apply_each)
         if self.fuse and x.shape[0] <= 16:
-            return int4_linear(fused("_f_silu_mul")(int4_linear(x, L["g"]), int4_linear(x, L["u"])), L["down"])
-        return int4_linear(F.silu(int4_linear(x, L["g"])) * int4_linear(x, L["u"]), L["down"])
+            return self._lin(fused("_f_silu_mul")(g, u), L["down"])
+        return self._lin(F.silu(g) * u, L["down"])
 
     def _attention(self, i, x, pos_idx, mask, prefill):
         L, j = self.layers[i], self.slot[i]
         T = x.shape[0]
-        qg = int4_linear(x, L["q"]).view(T, self.nh, 2 * self.hd)
+        x_hdmd = L.get("x_hdmd")
+        xh = self._hdmd(x, x_hdmd)
+        apply_each = x_hdmd is None
+        qg = self._lin(xh, L["q"], apply_hdmd=apply_each).view(T, self.nh, 2 * self.hd)
         q, gate = qg.chunk(2, dim=-1)
         gate = gate.reshape(T, -1)
-        k = int4_linear(x, L["k"]).view(T, self.nkv, self.hd)
-        v = int4_linear(x, L["v"]).view(T, self.nkv, self.hd)
+        k = self._lin(xh, L["k"], apply_hdmd=apply_each).view(T, self.nkv, self.hd)
+        v = self._lin(xh, L["v"], apply_hdmd=apply_each).view(T, self.nkv, self.hd)
         if self.kv is not None:
             return self._attention_kv(L, j, T, q, k, v, gate, pos_idx, mask, prefill)
         if self.fuse and T <= 16 and not prefill and not self.extending:   # one-token steps and verify passes
@@ -304,7 +584,7 @@ class Qwen35Decoder:
             kc[0].index_copy_(1, pos_idx, k)
             vc[0].index_copy_(1, pos_idx, v)
             out = bmm_attention(q[None], kc, vc, mask, self.hd ** -0.5)
-            return int4_linear(fused("_f_gate")(out[0].transpose(0, 1).reshape(T, -1), gate), L["o"])
+            return self._lin(fused("_f_gate")(out[0].transpose(0, 1).reshape(T, -1), gate), L["o"])
         if self.rope_impl == "fused":
             # zero-centred q/k norm with (1 + w) folded into the RoPE tables on the rotated dims
             qk = F.rms_norm(torch.cat([q, k], 1), (self.hd,), None, self.eps) * self.qk_w[j]   # weight before RoPE
@@ -328,27 +608,30 @@ class Qwen35Decoder:
         else:
             out = F.scaled_dot_product_attention(q[None], kc, vc, attn_mask=mask, enable_gqa=True, scale=scale)
         out = out[0].transpose(0, 1).reshape(T, -1) * torch.sigmoid(gate)
-        return int4_linear(out, L["o"])
+        return self._lin(out, L["o"])
 
     def _delta(self, i, x, prefill):
         from transformers.models.qwen3_5.modeling_qwen3_5 import causal_conv1d_fn, torch_chunk_gated_delta_rule
         L, j = self.layers[i], self.slot[i]
         T = x.shape[0]
-        mixed = int4_linear(x, L["qkv"])                                              # (T, conv_dim)
-        z = int4_linear(x, L["z"]).view(T, self.lv, self.dv)
+        x_hdmd = L.get("x_hdmd")
+        xh = self._hdmd(x, x_hdmd)
+        apply_each = x_hdmd is None
+        mixed = self._lin(xh, L["qkv"], apply_hdmd=apply_each)                        # (T, conv_dim)
+        z = self._lin(xh, L["z"], apply_hdmd=apply_each).view(T, self.lv, self.dv)
         b, a = F.linear(x, L["b"]), F.linear(x, L["a"])
         if self.fuse and T == 1 and not prefill and not self.extending:
             nc, S2, on = fused("_f_delta_step")(self.conv_state[j], mixed, L["conv"], self.rec_state[j][0], b, a, L["A_log"],
                                                 L["dt_bias"], z, L["norm"], self.eps, self.lk, self.dk, self.lv, self.dv)
             self.conv_state[j].copy_(nc)
             self.rec_state[j][0].copy_(S2)
-            return int4_linear(on, L["out"])
+            return self._lin(on, L["out"])
         if self.fuse and 1 < T <= self.verify_rows and not prefill and not self.extending:   # fused verify pass (H + F3a)
             full, hist, on = fused("_f_delta_verify")(self.conv_state[j], mixed, L["conv"], self.rec_state[j][0], b, a, L["A_log"],
                                                       L["dt_bias"], z, L["norm"], self.eps, self.lk, self.dk, self.lv, self.dv)
             self.conv_full[j, ..., :full.shape[-1]].copy_(full)
             self.rec_hist[j, :T].copy_(hist)
-            return int4_linear(on, L["out"])
+            return self._lin(on, L["out"])
         mt = mixed.t()[None]                                                          # (1, C, T)
         if self.extending and T > 1:
             full = torch.cat([self.conv_state[j], mt], -1).to(L["conv"].dtype)
@@ -398,7 +681,7 @@ class Qwen35Decoder:
         of = o.reshape(-1, self.dv).float()
         on = (of * torch.rsqrt(of.pow(2).mean(-1, keepdim=True) + self.eps)).to(x.dtype)
         on = (L["norm"] * on) * F.silu(z.reshape(-1, self.dv).float())
-        return int4_linear(on.to(x.dtype).reshape(T, -1), L["out"])
+        return self._lin(on.to(x.dtype).reshape(T, -1), L["out"])
 
     # ---- forward -----------------------------------------------------------------------------------
     def _attention_kv(self, L, j, T, q, k, v, gate, pos_idx, mask, prefill):
@@ -414,7 +697,7 @@ class Qwen35Decoder:
         scale = self.hd ** -0.5
         if T <= 16 and not prefill and not self.extending:
             out = self.kv.attend(j, q, pos_idx[:1], scale)                      # (nh, T, hd)
-            return int4_linear(fused("_f_gate")(out.transpose(0, 1).reshape(T, -1), gate), L["o"])
+            return self._lin(fused("_f_gate")(out.transpose(0, 1).reshape(T, -1), gate), L["o"])
         end = int(pos_idx[-1]) + 1
         kd, vd = self.kv.dense(j, end)
         with sdpa_kernel([SDPBackend.CUDNN_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
@@ -423,12 +706,12 @@ class Qwen35Decoder:
             else:
                 out = F.scaled_dot_product_attention(q[None], kd[None], vd[None], attn_mask=mask[..., :end], enable_gqa=True, scale=scale)
         out = out[0].transpose(0, 1).reshape(T, -1) * torch.sigmoid(gate)
-        return int4_linear(out, L["o"])
+        return self._lin(out, L["o"])
 
     def forward(self, ids, pos_idx, mask, exact_first: bool = False, skip_attn=(), skip_mlp=(), w4: bool = False,
-                prefill: bool = False):
+                prefill: bool = False, return_logits: str | bool = True):
         assert not w4 and self.plan.mode == "none" and not skip_attn and not skip_mlp, "not implemented for Qwen3.5 blocks"
-        h = self.embed[ids]
+        h = self._embed(ids)
         if self.fuse and (ids.shape[0] == 1 or ids.shape[0] <= self.verify_rows) and not prefill and not self.extending:
             e = self.eps
             x = fused("_f_norm")(h, self.layers[0]["ln1"], e)
@@ -438,13 +721,18 @@ class Qwen35Decoder:
                 nxt = self.layers[i + 1]["ln1"] if i + 1 < len(self.layers) else self.final_norm
                 h, x = fused("_f_add_norm")(h, self._mlp(i, xm), nxt, e)
             self.last_hidden = h
-            return F.linear(x, self.lm_head)
+            if not return_logits:
+                return None
+            return self._head(x[-1:] if return_logits == "last" else x)
         for i, L in enumerate(self.layers):
             x = self.norm(h, L["ln1"])
             h = h + (self._delta(i, x, prefill) if L["type"] == "delta" else self._attention(i, x, pos_idx, mask, prefill))
             h = h + self._mlp(i, self.norm(h, L["ln2"]))
         self.last_hidden = h
-        return F.linear(self.norm(h, self.final_norm), self.lm_head)
+        if not return_logits:
+            return None
+        xn = self.norm(h[-1:] if return_logits == "last" else h, self.final_norm)
+        return self._head(xn)
 
     # ---- multi-row verify (follow-up H) -----------------------------------------------------------------
     def enable_verify(self, rows: int):
@@ -462,6 +750,81 @@ class Qwen35Decoder:
         idx = n + 1 + torch.arange(self.conv_k - 1, device=self.dev)
         self.conv_state.copy_(self.conv_full.index_select(3, idx))
 
+    def _attention_tree(self, i: int, x: torch.Tensor, pos0: torch.Tensor, pos_idx: torch.Tensor,
+                        slot_idx: torch.Tensor, tree_mask: torch.Tensor, dense_mask=None):
+        L, j = self.layers[i], self.slot[i]
+        T = x.shape[0]
+        x_hdmd = L.get("x_hdmd")
+        xh = self._hdmd(x, x_hdmd)
+        apply_each = x_hdmd is None
+        qg = self._lin(xh, L["q"], apply_hdmd=apply_each).view(T, self.nh, 2 * self.hd)
+        q, gate = qg.chunk(2, dim=-1)
+        gate = gate.reshape(T, -1)
+        k = self._lin(xh, L["k"], apply_hdmd=apply_each).view(T, self.nkv, self.hd)
+        v = self._lin(xh, L["v"], apply_hdmd=apply_each).view(T, self.nkv, self.hd)
+        cos, sin = self.cos[pos_idx][:, None], self.sin[pos_idx][:, None]
+        q, k = fused("_f_qk_rope")(q, k, L["qn"], L["kn"], cos, sin, self.rot, self.eps)
+        scale = self.hd ** -0.5
+        if self.kv is not None:
+            self.kv.write(j, slot_idx, k.transpose(0, 1), v)
+            out = self.kv.attend_tree(j, q, pos0, tree_mask, scale)
+        else:
+            kc, vc = self.k_cache[j], self.v_cache[j]
+            kc[0].index_copy_(1, slot_idx, k)
+            vc[0].index_copy_(1, slot_idx, v.transpose(0, 1))
+            out = bmm_attention(q[None], kc, vc, dense_mask, scale)
+        return self._lin(fused("_f_gate")(out[0].transpose(0, 1).reshape(T, -1), gate)
+                         if self.kv is None else fused("_f_gate")(out.transpose(0, 1).reshape(T, -1), gate), L["o"])
+
+    def _delta_tree(self, i: int, x: torch.Tensor, parents: tuple[int, ...], win_idx: torch.Tensor):
+        L, j = self.layers[i], self.slot[i]
+        x_hdmd = L.get("x_hdmd")
+        xh = self._hdmd(x, x_hdmd)
+        apply_each = x_hdmd is None
+        mixed = self._lin(xh, L["qkv"], apply_hdmd=apply_each)
+        z = self._lin(xh, L["z"], apply_hdmd=apply_each).view(x.shape[0], self.lv, self.dv)
+        b, a = F.linear(x, L["b"]), F.linear(x, L["a"])
+        full, hist, on = fused("_f_delta_verify_tree")(
+            self.conv_state[j], mixed, L["conv"], self.rec_state[j][0], b, a, L["A_log"],
+            L["dt_bias"], z, L["norm"], self.eps, self.lk, self.dk, self.lv, self.dv, win_idx, parents,
+        )
+        self.conv_full[j, ..., :full.shape[-1]].copy_(full)
+        self.rec_hist[j, :len(parents)].copy_(hist)
+        return self._lin(on, L["out"])
+
+    def forward_tree(self, ids: torch.Tensor, pos0: torch.Tensor, pos_idx: torch.Tensor,
+                     slot_idx: torch.Tensor, tree_mask: torch.Tensor, parents: tuple[int, ...],
+                     win_idx: torch.Tensor, dense_mask=None) -> torch.Tensor:
+        """Tree verification forward for T <= 16 nodes; stores per-node DeltaNet/KV states for commit_tree."""
+        assert ids.shape[0] <= self.verify_rows, "forward_tree needs enable_verify(len(parents)) first"
+        h = self._embed(ids)
+        e = self.eps
+        x = fused("_f_norm")(h, self.layers[0]["ln1"], e)
+        for i, L in enumerate(self.layers):
+            a = (
+                self._delta_tree(i, x, parents, win_idx)
+                if L["type"] == "delta"
+                else self._attention_tree(i, x, pos0, pos_idx, slot_idx, tree_mask, dense_mask)
+            )
+            h, xm = fused("_f_add_norm")(h, a, L["ln2"], e)
+            nxt = self.layers[i + 1]["ln1"] if i + 1 < len(self.layers) else self.final_norm
+            h, x = fused("_f_add_norm")(h, self._mlp(i, xm), nxt, e)
+        self.last_hidden = h
+        return self._head(x)
+
+    def commit_tree(self, pos0: torch.Tensor, win_leaf: torch.Tensor, win_path_nodes: torch.Tensor, post_conv_idx: torch.Tensor):
+        """Compact DeltaNet + Attention KV states to match the winning branch of forward_tree. Graph-safe."""
+        self.rec_state.copy_(self.rec_hist.index_select(1, win_leaf.view(1)))
+        self.conv_state.copy_(self.conv_full.index_select(3, post_conv_idx))
+        if self.kv is not None:
+            for j in range(self.n_attn):
+                self.kv.compact_slots(j, pos0, win_path_nodes)
+        else:
+            src = pos0 + win_path_nodes
+            dst = pos0 + torch.arange(win_path_nodes.shape[0], device=self.dev, dtype=torch.long)
+            self.k_cache.index_copy_(3, dst, self.k_cache.index_select(3, src))
+            self.v_cache.index_copy_(3, dst, self.v_cache.index_select(3, src))
+
     def prefill(self, ids: torch.Tensor, w4: bool = False) -> torch.Tensor:
         T = ids.shape[0]
         self.k_cache.zero_()
@@ -474,6 +837,9 @@ class Qwen35Decoder:
         return self.forward(ids, pos, mask[None, None], prefill=True)
 
     def greedy(self, logits, w4=False):
+        if getattr(self, "_eos_idx", None) is not None:
+            logits = logits.clone()
+            logits.index_fill_(-1, self._eos_idx, float("-inf"))
         return logits.argmax(-1)
 
     def compile_step(self, on: bool = True):

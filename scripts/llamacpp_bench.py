@@ -161,10 +161,19 @@ def main():
         log = logdir / f"server_{run_name(cfg)}_{name.replace(' ', '_').replace('=', '')}.log"
         ctx_tokens = (args.context or 512) + args.n + 64
         dfile = d[1] if isinstance(d, tuple) else (d if d and d != "mtp" else None)
-        est = (Path(model).stat().st_size + (Path(dfile).stat().st_size if dfile else 0)) / 1e9 +             (1.1 if d == "mtp" or (isinstance(d, tuple) and d[0] != "draft-simple") else 2 if d else 1) * args.kv_bytes_per_token * ctx_tokens / 1e9   # MTP adds one layer's KV, a draft model a whole cache
-        if args.kv_bytes_per_token and est > args.max_gb:
-            res.setdefault("not_run", []).append({"config": name, "error": f"estimated {est:.1f} GB > {args.max_gb} GB"})
-            print(f"{name}: not run (estimated {est:.1f} GB of GPU memory)", flush=True)
+        est = (Path(model).stat().st_size + (Path(dfile).stat().st_size if dfile else 0)) / (1024 ** 3) + \
+            (1.1 if d == "mtp" or (isinstance(d, tuple) and d[0] != "draft-simple") else 2 if d else 1) * args.kv_bytes_per_token * ctx_tokens / (1024 ** 3)   # MTP adds one layer's KV, a draft model a whole cache
+        cap_gb = args.max_gb
+        try:
+            from radan_engine.vram import vram_stats
+            st_vram = vram_stats()
+            if st_vram["total_gb"] > 0:
+                cap_gb = min(args.max_gb, max(0.0, st_vram["free_gb"] - 1.5))
+        except Exception:  # noqa: BLE001
+            pass
+        if est > cap_gb:
+            res.setdefault("not_run", []).append({"config": name, "error": f"estimated {est:.1f} GiB > {cap_gb:.1f} GiB"})
+            print(f"{name}: not run (estimated {est:.1f} GiB > {cap_gb:.1f} GiB cap)", flush=True)
             continue
         try:
             res["rows"] += run_config(args, name, model, d, k, prompts, log)

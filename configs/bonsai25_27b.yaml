@@ -1,0 +1,15 @@
+# Ternary Bonsai 2.5 27B (Prism ML, built on Qwen3.8-27B hybrid DeltaNet + Gated Attention, 1.76/2.25 bpw)
+# GGUF carries prism.hadamard.* (block_size=1024) + Q2_0 target weights + Q4_0 blk.64 MTP layer.
+# Tokenizer matched to RedHatAI/Qwen3.8-27B-INT4 (248044=<|endoftext|>, 248046=<|im_end|>).
+model:
+  id: prism-ml/Ternary-Bonsai-2.5-27B-GGUF
+  revision: 28a7093cc25b
+  path: G:/models/RedHatAI/Qwen3.8-27B-INT4
+  gguf: G:/models/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf
+  gguf_ptq: G:/models/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf
+  dtype: bfloat16
+  expected:
+    num_hidden_layers: 64
+    hidden_size: 5120
+device: cuda:0
+seed: 0
