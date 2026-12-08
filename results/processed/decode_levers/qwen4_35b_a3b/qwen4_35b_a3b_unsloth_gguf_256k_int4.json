@@ -1,0 +1,64 @@
+{
+  "model": "G:\\models\\unsloth\\Qwen4-35B-A3B-GGUF\\UD-Q4_K_M\\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "kv_mode": "int4",
+  "dense_quant": "fp8_row",
+  "vram_stats": {
+    "free_gb": 5.0386505126953125,
+    "total_gb": 31.81585693359375,
+    "used_gb": 26.777206420898438,
+    "torch_alloc_gb": 22.241082668304443,
+    "torch_reserved_gb": 22.84375
+  },
+  "sample": "Gated DeltaNet is a linear attention mechanism that uses gating and delta-rule updates to efficiently manage memory, but it lacks the ability to perform selective retrieval of specific",
+  "exactness": {
+    "batch_invariant_k2_mismatches": 0,
+    "plain": {
+      "violations": 0,
+      "near_ties": 1,
+      "graph_mismatches": 0,
+      "tokens_per_s": 127.64
+    },
+    "spec_k2_graph_mismatches": 0,
+    "k=2": {
+      "violations": 2,
+      "near_ties": 1,
+      "match_plain": "14/32",
+      "accept_rate": 0.5161,
+      "tokens_per_s": 44.96
+    },
+    "k=3": {
+      "violations": 1,
+      "near_ties": 2,
+      "match_plain": "14/32",
+      "accept_rate": 0.2745,
+      "tokens_per_s": 53.12
+    },
+    "k=4": {
+      "violations": 1,
+      "near_ties": 3,
+      "match_plain": "14/32",
+      "accept_rate": 0.2581,
+      "tokens_per_s": 55.06
+    },
+    "adaptive": {
+      "violations": 1,
+      "near_ties": 1,
+      "match_plain": "14/32",
+      "accept_rate": 0.3514,
+      "tokens_per_s": 44.2
+    }
+  },
+  "contexts": {
+    "262144": {
+      "plain_tps": 107.4,
+      "plain_prefill_s": 115.827,
+      "prefill_tps": 2263.2,
+      "adaptive_mtp_tps": 157.29,
+      "adaptive_accept_rate": 0.5417,
+      "adaptive_prefill_s": 115.827,
+      "violations": 0,
+      "near_ties": 0,
+      "match_plain": "64/64"
+    }
+  }
+}

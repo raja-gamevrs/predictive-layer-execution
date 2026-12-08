@@ -16,3 +16,7 @@ results/raw/*
 
 # Local secrets
 .env
+
+# Node / frontend build caches
+node_modules/
+*.tsbuildinfo

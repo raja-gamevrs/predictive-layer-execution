@@ -1,0 +1,806 @@
+{
+  "model": "G:\\models\\unsloth\\Qwen4-35B-A3B-GGUF\\UD-Q4_K_M\\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "calibration": {
+    "calib_tokens": 2048,
+    "calib_s": 26.07,
+    "q_conc_min": 0.4764,
+    "q_conc_mean": 0.6366,
+    "q_conc_max": 0.8184,
+    "calib_path": "C:\\Users\\gamev\\predictive-layer-execution\\results\\processed\\decode_levers\\qwen4_35b_a3b\\qwen4_triattention_calib.pt"
+  },
+  "parity_and_4x_compression": {
+    "b4_eager_vs_graph_mismatches": 0,
+    "total_tokens": 128,
+    "samples": [
+      "def binary_search(arr, target):\n    left, right = 0, len(arr) - 1\n    while left <= right:\n        mid",
+      ".\n\nStandard softmax attention computes pairwise interactions between all tokens in a sequence, resulting in a ",
+      "ups per month for the last 12 months, returning month_start, month_label, and signups.\n\nThe query uses a CTE t",
+      " 3 x16 in 1.2 ms. What is the effective bandwidth? Is this close to the theoretical maximum?Here is a step-by-"
+    ],
+    "compress_4x_4096_to_1024": {
+      "tri_logit_cos_vs_full": 0.93306,
+      "win_logit_cos_vs_full": 0.96991,
+      "tri_top1_matches_full": true,
+      "win_top1_matches_full": true,
+      "compactions": 12,
+      "evicted_tokens": 3072,
+      "tri_continuation": " k <= 2025 divides 2025!, so gcd(2025! + "
+    }
+  },
+  "sweep_int4_b2048": {
+    "kv_mode": "int4",
+    "budget": 2048,
+    "runs": [
+      {
+        "batch_size": 1,
+        "gpu_kv_gb": 0.013,
+        "vram": {
+          "free_gb": 9.3505859375,
+          "total_gb": 31.81585693359375,
+          "used_gb": 22.46527099609375,
+          "torch_alloc_gb": 19.34501361846924,
+          "torch_reserved_gb": 19.615234375
+        },
+        "bench": {
+          "batch_size": 1,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.4541,
+          "step_ms": 9.46,
+          "agg_tps": 105.71,
+          "per_stream_tps": 105.71,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 1.44,
+          "amortized_step_ms": 9.466,
+          "amortized_agg_tps": 105.64
+        }
+      },
+      {
+        "batch_size": 4,
+        "gpu_kv_gb": 0.052,
+        "vram": {
+          "free_gb": 6.826026916503906,
+          "total_gb": 31.81585693359375,
+          "used_gb": 24.989830017089844,
+          "torch_alloc_gb": 19.565213203430176,
+          "torch_reserved_gb": 19.98046875
+        },
+        "bench": {
+          "batch_size": 4,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.6455,
+          "step_ms": 13.448,
+          "agg_tps": 297.44,
+          "per_stream_tps": 74.36,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 1.17,
+          "amortized_step_ms": 13.453,
+          "amortized_agg_tps": 297.33
+        }
+      },
+      {
+        "batch_size": 8,
+        "gpu_kv_gb": 0.104,
+        "vram": {
+          "free_gb": 6.2649383544921875,
+          "total_gb": 31.81585693359375,
+          "used_gb": 25.550918579101562,
+          "torch_alloc_gb": 19.85846519470215,
+          "torch_reserved_gb": 20.55859375
+        },
+        "bench": {
+          "batch_size": 8,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.8612,
+          "step_ms": 17.942,
+          "agg_tps": 445.87,
+          "per_stream_tps": 55.73,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 1.52,
+          "amortized_step_ms": 17.948,
+          "amortized_agg_tps": 445.73
+        }
+      },
+      {
+        "batch_size": 16,
+        "gpu_kv_gb": 0.208,
+        "vram": {
+          "free_gb": 5.2482757568359375,
+          "total_gb": 31.81585693359375,
+          "used_gb": 26.567581176757812,
+          "torch_alloc_gb": 20.442808151245117,
+          "torch_reserved_gb": 21.564453125
+        },
+        "bench": {
+          "batch_size": 16,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 1.1726,
+          "step_ms": 24.429,
+          "agg_tps": 654.96,
+          "per_stream_tps": 40.94,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 3.18,
+          "amortized_step_ms": 24.441,
+          "amortized_agg_tps": 654.64
+        }
+      },
+      {
+        "batch_size": 24,
+        "gpu_kv_gb": 0.312,
+        "vram": {
+          "free_gb": 4.28326416015625,
+          "total_gb": 31.81585693359375,
+          "used_gb": 27.5325927734375,
+          "torch_alloc_gb": 21.041810035705566,
+          "torch_reserved_gb": 22.69140625
+        },
+        "bench": {
+          "batch_size": 24,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 2.6745,
+          "step_ms": 55.719,
+          "agg_tps": 430.73,
+          "per_stream_tps": 17.95,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 3.28,
+          "amortized_step_ms": 55.732,
+          "amortized_agg_tps": 430.63
+        }
+      },
+      {
+        "batch_size": 32,
+        "gpu_kv_gb": 0.416,
+        "vram": {
+          "free_gb": 3.1875686645507812,
+          "total_gb": 31.81585693359375,
+          "used_gb": 28.62828826904297,
+          "torch_alloc_gb": 21.612825393676758,
+          "torch_reserved_gb": 23.728515625
+        },
+        "bench": {
+          "batch_size": 32,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 2.9556,
+          "step_ms": 61.576,
+          "agg_tps": 519.68,
+          "per_stream_tps": 16.24,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 4.87,
+          "amortized_step_ms": 61.595,
+          "amortized_agg_tps": 519.52
+        }
+      },
+      {
+        "batch_size": 48,
+        "gpu_kv_gb": 0.624,
+        "vram": {
+          "free_gb": 1.30218505859375,
+          "total_gb": 31.81585693359375,
+          "used_gb": 30.513671875,
+          "torch_alloc_gb": 22.78314781188965,
+          "torch_reserved_gb": 25.923828125
+        },
+        "bench": {
+          "batch_size": 48,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 3.8392,
+          "step_ms": 79.984,
+          "agg_tps": 600.12,
+          "per_stream_tps": 12.5,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 13.44,
+          "amortized_step_ms": 80.036,
+          "amortized_agg_tps": 599.73
+        }
+      },
+      {
+        "batch_size": 64,
+        "gpu_kv_gb": 0.832,
+        "vram": {
+          "free_gb": 0.0,
+          "total_gb": 31.81585693359375,
+          "used_gb": 31.81585693359375,
+          "torch_alloc_gb": 23.95359230041504,
+          "torch_reserved_gb": 28.0390625
+        },
+        "bench": {
+          "batch_size": 64,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 12.799,
+          "step_ms": 266.646,
+          "agg_tps": 240.02,
+          "per_stream_tps": 3.75,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 8.45,
+          "amortized_step_ms": 266.679,
+          "amortized_agg_tps": 239.99
+        }
+      },
+      {
+        "batch_size": 72,
+        "gpu_kv_gb": 0.936,
+        "vram": {
+          "free_gb": 0.0,
+          "total_gb": 31.81585693359375,
+          "used_gb": 31.81585693359375,
+          "torch_alloc_gb": 24.58083438873291,
+          "torch_reserved_gb": 29.1796875
+        },
+        "bench": {
+          "batch_size": 72,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 19.501,
+          "step_ms": 406.271,
+          "agg_tps": 177.22,
+          "per_stream_tps": 2.46,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 8.95,
+          "amortized_step_ms": 406.306,
+          "amortized_agg_tps": 177.21
+        }
+      },
+      {
+        "batch_size": 80,
+        "gpu_kv_gb": 1.04,
+        "vram": {
+          "free_gb": 0.0,
+          "total_gb": 31.81585693359375,
+          "used_gb": 31.81585693359375,
+          "torch_alloc_gb": 25.123818397521973,
+          "torch_reserved_gb": 30.16796875
+        },
+        "bench": {
+          "batch_size": 80,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 57.9647,
+          "step_ms": 1207.597,
+          "agg_tps": 66.25,
+          "per_stream_tps": 0.83,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 38.5,
+          "amortized_step_ms": 1207.747,
+          "amortized_agg_tps": 66.24
+        }
+      }
+    ],
+    "stop_reason": "Failed at B=88: OutOfMemoryError: CUDA out of memory. Tried to allocate 5.16 GiB. GPU 0 has a total capacity of 31.82 GiB of which 2.68 GiB is free. Process 27052 has 17179869184.00 GiB memory in use. Process 31456 has 17179869184.00 GiB memory in use. Process 20924 has 17179869184.00 GiB memory in use. Process 43572 has 17179869184.00 GiB memory in use. Process 17340 has 17179869184.00 GiB memory in use. Process 14728 has 17179869184.00 GiB memory in use. Process 21604 has 17179869184.00 GiB memory in use. Process 38992 has 17179869184.00 GiB memory in use. Process 15732 has 17179869184.00 GiB memory in use. Process 16516 has 17179869184.00 GiB memory in use. Process 45156 has 17179869184.00 GiB memory in use. Process 2148 has 17179869184.00 GiB memory in use. Process 11580 has 17179869184.00 GiB memory in use. Process 1544 has 17179869184.00 GiB memory in use. Process 18224 has 17179869184.00 GiB memory in use. Process 36116 has 17179869184.00 GiB memory in use. Process 25320 has 17179869184.00 GiB memory in use. Process 18620 has 17179869184.00 GiB memory in use. Process 31864 has 17179869184.00 GiB memory in use. Process 45196 has 17179869184.00 GiB memory in use. Process 22600 has 17179869184.00 GiB memory in use. Process 15284 has 17179869184.00 GiB memory in use. Process 31732 has 17179869184.00 GiB memory in use. Process 33844 has 17179869184.00 GiB memory in use. Process 17896 has 17179869184.00 GiB memory in use. Process 22172 has 17179869184.00 GiB memory in use. Process 8168 has 17179869184.00 GiB memory in use. Process 39392 has 17179869184.00 GiB memory in use. Process 16308 has 17179869184.00 GiB memory in use. Process 26696 has 17179869184.00 GiB memory in use. Process 44368 has 17179869184.00 GiB memory in use. Process 20360 has 17179869184.00 GiB memory in use. Process 34812 has 17179869184.00 GiB memory in use. Process 13884 has 17179869184.00 GiB memory in use. Process 21852 has 17179869184.00 GiB memory in use. Process 15896 has 17179869184.00 GiB memory in use. Process 2612 has 17179869184.00 GiB memory in use. Process 11516 has 17179869184.00 GiB memory in use. Process 39420 has 17179869184.00 GiB memory in use. Including non-PyTorch memory, this process has 17179869184.00 GiB memory in use. Of the allocated memory 25.68 GiB is allocated by PyTorch, and 177.53 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)"
+  },
+  "sweep_int8_b2048": {
+    "kv_mode": "int8",
+    "budget": 2048,
+    "runs": [
+      {
+        "batch_size": 1,
+        "gpu_kv_gb": 0.024,
+        "vram": {
+          "free_gb": 10.4833984375,
+          "total_gb": 31.81585693359375,
+          "used_gb": 21.33245849609375,
+          "torch_alloc_gb": 19.35575580596924,
+          "torch_reserved_gb": 19.615234375
+        },
+        "bench": {
+          "batch_size": 1,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 6.3068,
+          "step_ms": 131.392,
+          "agg_tps": 7.61,
+          "per_stream_tps": 7.61,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 1.38,
+          "amortized_step_ms": 131.397,
+          "amortized_agg_tps": 7.61
+        }
+      },
+      {
+        "batch_size": 4,
+        "gpu_kv_gb": 0.096,
+        "vram": {
+          "free_gb": 10.0087890625,
+          "total_gb": 31.81585693359375,
+          "used_gb": 21.80706787109375,
+          "torch_alloc_gb": 19.609280586242676,
+          "torch_reserved_gb": 20.08984375
+        },
+        "bench": {
+          "batch_size": 4,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.5288,
+          "step_ms": 11.016,
+          "agg_tps": 363.12,
+          "per_stream_tps": 90.78,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 1.48,
+          "amortized_step_ms": 11.022,
+          "amortized_agg_tps": 362.91
+        }
+      },
+      {
+        "batch_size": 8,
+        "gpu_kv_gb": 0.192,
+        "vram": {
+          "free_gb": 9.4736328125,
+          "total_gb": 31.81585693359375,
+          "used_gb": 22.34222412109375,
+          "torch_alloc_gb": 19.94513511657715,
+          "torch_reserved_gb": 20.625
+        },
+        "bench": {
+          "batch_size": 8,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.6711,
+          "step_ms": 13.982,
+          "agg_tps": 572.16,
+          "per_stream_tps": 71.52,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 2.39,
+          "amortized_step_ms": 13.991,
+          "amortized_agg_tps": 571.8
+        }
+      },
+      {
+        "batch_size": 16,
+        "gpu_kv_gb": 0.384,
+        "vram": {
+          "free_gb": 8.3583984375,
+          "total_gb": 31.81585693359375,
+          "used_gb": 23.45745849609375,
+          "torch_alloc_gb": 20.618345260620117,
+          "torch_reserved_gb": 21.740234375
+        },
+        "bench": {
+          "batch_size": 16,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.9465,
+          "step_ms": 19.72,
+          "agg_tps": 811.38,
+          "per_stream_tps": 50.71,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 3.89,
+          "amortized_step_ms": 19.735,
+          "amortized_agg_tps": 810.74
+        }
+      },
+      {
+        "batch_size": 24,
+        "gpu_kv_gb": 0.576,
+        "vram": {
+          "free_gb": 5.3721771240234375,
+          "total_gb": 31.81585693359375,
+          "used_gb": 26.443679809570312,
+          "torch_alloc_gb": 21.290603637695312,
+          "torch_reserved_gb": 22.953125
+        },
+        "bench": {
+          "batch_size": 24,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 2.1208,
+          "step_ms": 44.182,
+          "agg_tps": 543.2,
+          "per_stream_tps": 22.63,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 6.96,
+          "amortized_step_ms": 44.209,
+          "amortized_agg_tps": 542.88
+        }
+      },
+      {
+        "batch_size": 32,
+        "gpu_kv_gb": 0.767,
+        "vram": {
+          "free_gb": 4.296669006347656,
+          "total_gb": 31.81585693359375,
+          "used_gb": 27.519187927246094,
+          "torch_alloc_gb": 21.964143753051758,
+          "torch_reserved_gb": 24.080078125
+        },
+        "bench": {
+          "batch_size": 32,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 2.4975,
+          "step_ms": 52.032,
+          "agg_tps": 615.01,
+          "per_stream_tps": 19.22,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 8.26,
+          "amortized_step_ms": 52.064,
+          "amortized_agg_tps": 614.63
+        }
+      },
+      {
+        "batch_size": 48,
+        "gpu_kv_gb": 1.151,
+        "vram": {
+          "free_gb": 2.0579605102539062,
+          "total_gb": 31.81585693359375,
+          "used_gb": 29.757896423339844,
+          "torch_alloc_gb": 23.31024742126465,
+          "torch_reserved_gb": 26.451171875
+        },
+        "bench": {
+          "batch_size": 48,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 3.0892,
+          "step_ms": 64.359,
+          "agg_tps": 745.82,
+          "per_stream_tps": 15.54,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 11.62,
+          "amortized_step_ms": 64.404,
+          "amortized_agg_tps": 745.3
+        }
+      },
+      {
+        "batch_size": 64,
+        "gpu_kv_gb": 1.535,
+        "vram": {
+          "free_gb": 0.0,
+          "total_gb": 31.81585693359375,
+          "used_gb": 31.81585693359375,
+          "torch_alloc_gb": 24.65647315979004,
+          "torch_reserved_gb": 28.7421875
+        },
+        "bench": {
+          "batch_size": 64,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 3.2756,
+          "step_ms": 68.242,
+          "agg_tps": 937.83,
+          "per_stream_tps": 14.65,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 15.79,
+          "amortized_step_ms": 68.304,
+          "amortized_agg_tps": 936.99
+        }
+      },
+      {
+        "batch_size": 72,
+        "gpu_kv_gb": 1.727,
+        "vram": {
+          "free_gb": 0.0,
+          "total_gb": 31.81585693359375,
+          "used_gb": 31.81585693359375,
+          "torch_alloc_gb": 25.33035945892334,
+          "torch_reserved_gb": 29.90234375
+        },
+        "bench": {
+          "batch_size": 72,
+          "budget": 2048,
+          "cap": 2304,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 6.9981,
+          "step_ms": 145.793,
+          "agg_tps": 493.85,
+          "per_stream_tps": 6.86,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 38.38,
+          "amortized_step_ms": 145.943,
+          "amortized_agg_tps": 493.34
+        }
+      }
+    ],
+    "stop_reason": "Failed at B=80: OutOfMemoryError: CUDA out of memory. Tried to allocate 4.69 GiB. GPU 0 has a total capacity of 31.82 GiB of which 2.25 GiB is free. Process 27052 has 17179869184.00 GiB memory in use. Process 31456 has 17179869184.00 GiB memory in use. Process 20924 has 17179869184.00 GiB memory in use. Process 43572 has 17179869184.00 GiB memory in use. Process 17340 has 17179869184.00 GiB memory in use. Process 14728 has 17179869184.00 GiB memory in use. Process 21604 has 17179869184.00 GiB memory in use. Process 38992 has 17179869184.00 GiB memory in use. Process 15732 has 17179869184.00 GiB memory in use. Process 16516 has 17179869184.00 GiB memory in use. Process 45156 has 17179869184.00 GiB memory in use. Process 2148 has 17179869184.00 GiB memory in use. Process 11580 has 17179869184.00 GiB memory in use. Process 1544 has 17179869184.00 GiB memory in use. Process 18224 has 17179869184.00 GiB memory in use. Process 36116 has 17179869184.00 GiB memory in use. Process 25320 has 17179869184.00 GiB memory in use. Process 18620 has 17179869184.00 GiB memory in use. Process 31864 has 17179869184.00 GiB memory in use. Process 45196 has 17179869184.00 GiB memory in use. Process 22600 has 17179869184.00 GiB memory in use. Process 15284 has 17179869184.00 GiB memory in use. Process 31732 has 17179869184.00 GiB memory in use. Process 33844 has 17179869184.00 GiB memory in use. Process 17896 has 17179869184.00 GiB memory in use. Process 22172 has 17179869184.00 GiB memory in use. Process 8168 has 17179869184.00 GiB memory in use. Process 39392 has 17179869184.00 GiB memory in use. Process 16308 has 17179869184.00 GiB memory in use. Process 26696 has 17179869184.00 GiB memory in use. Process 44368 has 17179869184.00 GiB memory in use. Process 20360 has 17179869184.00 GiB memory in use. Process 34812 has 17179869184.00 GiB memory in use. Process 13884 has 17179869184.00 GiB memory in use. Process 21852 has 17179869184.00 GiB memory in use. Process 15896 has 17179869184.00 GiB memory in use. Process 2612 has 17179869184.00 GiB memory in use. Process 11516 has 17179869184.00 GiB memory in use. Process 39420 has 17179869184.00 GiB memory in use. Including non-PyTorch memory, this process has 17179869184.00 GiB memory in use. Of the allocated memory 26.08 GiB is allocated by PyTorch, with 84.00 MiB allocated in private pools (e.g., CUDA Graphs), and 167.46 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)"
+  },
+  "sweep_int4_b4096": {
+    "kv_mode": "int4",
+    "budget": 4096,
+    "runs": [
+      {
+        "batch_size": 1,
+        "gpu_kv_gb": 0.025,
+        "vram": {
+          "free_gb": 10.4833984375,
+          "total_gb": 31.81585693359375,
+          "used_gb": 21.33245849609375,
+          "torch_alloc_gb": 19.356820106506348,
+          "torch_reserved_gb": 19.615234375
+        },
+        "bench": {
+          "batch_size": 1,
+          "budget": 4096,
+          "cap": 4352,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 4.8192,
+          "step_ms": 100.399,
+          "agg_tps": 9.96,
+          "per_stream_tps": 9.96,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 8.84,
+          "amortized_step_ms": 100.434,
+          "amortized_agg_tps": 9.96
+        }
+      },
+      {
+        "batch_size": 4,
+        "gpu_kv_gb": 0.098,
+        "vram": {
+          "free_gb": 10.0126953125,
+          "total_gb": 31.81585693359375,
+          "used_gb": 21.80316162109375,
+          "torch_alloc_gb": 19.610936164855957,
+          "torch_reserved_gb": 20.0859375
+        },
+        "bench": {
+          "batch_size": 4,
+          "budget": 4096,
+          "cap": 4352,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.7161,
+          "step_ms": 14.918,
+          "agg_tps": 268.14,
+          "per_stream_tps": 67.03,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 1.34,
+          "amortized_step_ms": 14.923,
+          "amortized_agg_tps": 268.04
+        }
+      },
+      {
+        "batch_size": 16,
+        "gpu_kv_gb": 0.393,
+        "vram": {
+          "free_gb": 8.3134765625,
+          "total_gb": 31.81585693359375,
+          "used_gb": 23.50238037109375,
+          "torch_alloc_gb": 20.626737594604492,
+          "torch_reserved_gb": 21.78515625
+        },
+        "bench": {
+          "batch_size": 16,
+          "budget": 4096,
+          "cap": 4352,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.9454,
+          "step_ms": 19.696,
+          "agg_tps": 812.35,
+          "per_stream_tps": 50.77,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 4.25,
+          "amortized_step_ms": 19.713,
+          "amortized_agg_tps": 811.65
+        }
+      },
+      {
+        "batch_size": 32,
+        "gpu_kv_gb": 0.785,
+        "vram": {
+          "free_gb": 4.211830139160156,
+          "total_gb": 31.81585693359375,
+          "used_gb": 27.604026794433594,
+          "torch_alloc_gb": 21.982393264770508,
+          "torch_reserved_gb": 24.12890625
+        },
+        "bench": {
+          "batch_size": 32,
+          "budget": 4096,
+          "cap": 4352,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 2.4419,
+          "step_ms": 50.873,
+          "agg_tps": 629.01,
+          "per_stream_tps": 19.66,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 8.88,
+          "amortized_step_ms": 50.908,
+          "amortized_agg_tps": 628.58
+        }
+      },
+      {
+        "batch_size": 48,
+        "gpu_kv_gb": 1.178,
+        "vram": {
+          "free_gb": 2.0462493896484375,
+          "total_gb": 31.81585693359375,
+          "used_gb": 29.769607543945312,
+          "torch_alloc_gb": 23.337438583374023,
+          "torch_reserved_gb": 26.447265625
+        },
+        "bench": {
+          "batch_size": 48,
+          "budget": 4096,
+          "cap": 4352,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 2.9452,
+          "step_ms": 61.358,
+          "agg_tps": 782.3,
+          "per_stream_tps": 16.3,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 12.69,
+          "amortized_step_ms": 61.408,
+          "amortized_agg_tps": 781.66
+        }
+      },
+      {
+        "batch_size": 64,
+        "gpu_kv_gb": 1.57,
+        "vram": {
+          "free_gb": 0.0,
+          "total_gb": 31.81585693359375,
+          "used_gb": 31.81585693359375,
+          "torch_alloc_gb": 24.69297218322754,
+          "torch_reserved_gb": 28.787109375
+        },
+        "bench": {
+          "batch_size": 64,
+          "budget": 4096,
+          "cap": 4352,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 3.1484,
+          "step_ms": 65.591,
+          "agg_tps": 975.75,
+          "per_stream_tps": 15.25,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 16.82,
+          "amortized_step_ms": 65.657,
+          "amortized_agg_tps": 974.76
+        }
+      },
+      {
+        "batch_size": 72,
+        "gpu_kv_gb": 1.766,
+        "vram": {
+          "free_gb": 0.0,
+          "total_gb": 31.81585693359375,
+          "used_gb": 31.81585693359375,
+          "torch_alloc_gb": 25.37241268157959,
+          "torch_reserved_gb": 29.953125
+        },
+        "bench": {
+          "batch_size": 72,
+          "budget": 4096,
+          "cap": 4352,
+          "logical_pos": 262080,
+          "n_steps": 48,
+          "use_cuda_graph": true,
+          "elapsed_s": 9.7548,
+          "step_ms": 203.224,
+          "agg_tps": 354.29,
+          "per_stream_tps": 4.92,
+          "compactions_during_run": 0,
+          "evicted_tokens_during_run": 0,
+          "compact_ms": 35.52,
+          "amortized_step_ms": 203.363,
+          "amortized_agg_tps": 354.05
+        }
+      }
+    ],
+    "stop_reason": "Failed at B=80: OutOfMemoryError: CUDA out of memory. Tried to allocate 4.69 GiB. GPU 0 has a total capacity of 31.82 GiB of which 2.21 GiB is free. Process 27052 has 17179869184.00 GiB memory in use. Process 31456 has 17179869184.00 GiB memory in use. Process 20924 has 17179869184.00 GiB memory in use. Process 43572 has 17179869184.00 GiB memory in use. Process 17340 has 17179869184.00 GiB memory in use. Process 14728 has 17179869184.00 GiB memory in use. Process 21604 has 17179869184.00 GiB memory in use. Process 38992 has 17179869184.00 GiB memory in use. Process 15732 has 17179869184.00 GiB memory in use. Process 16516 has 17179869184.00 GiB memory in use. Process 45156 has 17179869184.00 GiB memory in use. Process 2148 has 17179869184.00 GiB memory in use. Process 11580 has 17179869184.00 GiB memory in use. Process 1544 has 17179869184.00 GiB memory in use. Process 18224 has 17179869184.00 GiB memory in use. Process 36116 has 17179869184.00 GiB memory in use. Process 25320 has 17179869184.00 GiB memory in use. Process 18620 has 17179869184.00 GiB memory in use. Process 31864 has 17179869184.00 GiB memory in use. Process 45196 has 17179869184.00 GiB memory in use. Process 22600 has 17179869184.00 GiB memory in use. Process 15284 has 17179869184.00 GiB memory in use. Process 31732 has 17179869184.00 GiB memory in use. Process 33844 has 17179869184.00 GiB memory in use. Process 17896 has 17179869184.00 GiB memory in use. Process 22172 has 17179869184.00 GiB memory in use. Process 8168 has 17179869184.00 GiB memory in use. Process 39392 has 17179869184.00 GiB memory in use. Process 16308 has 17179869184.00 GiB memory in use. Process 26696 has 17179869184.00 GiB memory in use. Process 44368 has 17179869184.00 GiB memory in use. Process 20360 has 17179869184.00 GiB memory in use. Process 34812 has 17179869184.00 GiB memory in use. Process 13884 has 17179869184.00 GiB memory in use. Process 21852 has 17179869184.00 GiB memory in use. Process 15896 has 17179869184.00 GiB memory in use. Process 2612 has 17179869184.00 GiB memory in use. Process 11516 has 17179869184.00 GiB memory in use. Process 39420 has 17179869184.00 GiB memory in use. Including non-PyTorch memory, this process has 17179869184.00 GiB memory in use. Of the allocated memory 26.13 GiB is allocated by PyTorch, with 84.00 MiB allocated in private pools (e.g., CUDA Graphs), and 180.74 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)"
+  },
+  "summary": {
+    "int4_b2048": {
+      "max_batch": 80,
+      "best_agg_batch": 16,
+      "best_agg_tps": 654.96,
+      "best_agg_per_stream": 40.94,
+      "amortized_agg_tps": 654.64,
+      "b1_tps": 105.71
+    },
+    "int8_b2048": {
+      "max_batch": 72,
+      "best_agg_batch": 64,
+      "best_agg_tps": 937.83,
+      "best_agg_per_stream": 14.65,
+      "amortized_agg_tps": 936.99,
+      "b1_tps": 7.61
+    },
+    "int4_b4096": {
+      "max_batch": 72,
+      "best_agg_batch": 64,
+      "best_agg_tps": 975.75,
+      "best_agg_per_stream": 15.25,
+      "amortized_agg_tps": 974.76,
+      "b1_tps": 9.96
+    }
+  }
+}

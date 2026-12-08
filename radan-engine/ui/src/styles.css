@@ -1,0 +1,339 @@
+html, body, #root {
+  height: 100%;
+  margin: 0;
+}
+
+.radan-workspace-split {
+  display: flex;
+  height: 100%;
+  width: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.radan-primary-pane {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Right Split Preview Pane (Astryx-tokenized) */
+.radan-preview-pane {
+  width: 44%;
+  min-width: 340px;
+  max-width: 720px;
+  border-left: 1px solid var(--color-border-subtle, rgba(127, 127, 127, 0.2));
+  background: var(--color-background-wash, rgba(127, 127, 127, 0.04));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.radan-preview-head {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--color-border-subtle, rgba(127, 127, 127, 0.18));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.radan-preview-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--color-border-subtle, rgba(127, 127, 127, 0.16));
+  overflow-x: auto;
+}
+
+.radan-preview-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 18px;
+}
+
+.radan-preview-frame {
+  width: 100%;
+  height: 100%;
+  min-height: 460px;
+  border: 1px solid var(--color-border-subtle, rgba(127, 127, 127, 0.2));
+  border-radius: 12px;
+  background: #ffffff;
+}
+
+/* Chat Editorial Stream, Scroll Rail & Pagination */
+.radan-chat-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.radan-loading-strip {
+  padding: 12px 24px 0 42px;
+  flex-shrink: 0;
+}
+
+.radan-loading-inner {
+  max-width: 820px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.radan-chat-viewport {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 24px 28px 28px 46px;
+}
+
+.radan-chat-column {
+  max-width: 820px;
+  margin: 0 auto;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+.radan-composer-wrap {
+  max-width: 820px;
+  margin: 0 auto;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 24px 18px 42px;
+  flex-shrink: 0;
+}
+
+.radan-pagination-bar {
+  max-width: 820px;
+  width: 100%;
+  margin: 0 auto 16px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--color-border-subtle, rgba(127, 127, 127, 0.18));
+  background: var(--color-background-wash, rgba(127, 127, 127, 0.06));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.radan-turn-rail {
+  position: absolute;
+  left: 12px;
+  top: 46%;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 15;
+  padding: 6px 2px;
+}
+
+.radan-rail-tick {
+  width: 10px;
+  height: 3px;
+  border-radius: 3px;
+  border: none;
+  padding: 0;
+  background: var(--color-border-subtle, rgba(127, 127, 127, 0.35));
+  cursor: pointer;
+  transition: width 0.14s ease, background 0.14s ease;
+}
+
+.radan-rail-tick:hover {
+  width: 16px;
+  background: var(--color-text-primary, currentColor);
+}
+
+.radan-rail-tick.active {
+  width: 18px;
+  background: var(--color-accent, #0a7);
+}
+
+.radan-user-bubble {
+  background: var(--color-background-wash, rgba(127, 127, 127, 0.08));
+  border: 1px solid var(--color-border-subtle, rgba(127, 127, 127, 0.16));
+  border-radius: 14px;
+  padding: 14px 18px;
+}
+
+.radan-asst-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 2px 0 14px;
+  border-bottom: 1px solid var(--color-border-subtle, rgba(127, 127, 127, 0.14));
+}
+
+.radan-asst-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.radan-prose {
+  max-width: 100%;
+  line-height: 1.7;
+}
+
+.radan-telemetry-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.radan-telemetry-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.radan-asst-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.radan-scroll-bottom-btn {
+  position: absolute;
+  right: 28px;
+  bottom: 140px;
+  z-index: 20;
+}
+
+/* Non-Chat Page Container */
+.radan-scroll-page {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.radan-page {
+  width: 100%;
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 26px 32px 72px;
+  box-sizing: border-box;
+}
+
+.radan-page-header {
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--color-border-subtle, rgba(127, 127, 127, 0.18));
+}
+
+.radan-step-label {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  opacity: 0.65;
+  margin-bottom: 4px;
+}
+
+.radan-divider {
+  height: 1px;
+  width: 100%;
+  background: var(--color-border-subtle, rgba(127, 127, 127, 0.16));
+  margin: 4px 0;
+}
+
+.radan-seg-track {
+  position: relative;
+  height: 22px;
+  width: 100%;
+  margin: 6px 0;
+  border-radius: 999px;
+  background: var(--color-background-wash, rgba(127, 127, 127, 0.14));
+  overflow: hidden;
+  display: flex;
+}
+
+.radan-seg-ceil {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2.5px;
+  background: var(--color-status-warning, #d97706);
+  z-index: 3;
+}
+
+.radan-slots-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
+  gap: 12px;
+}
+
+.radan-slot-tile {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--color-border-subtle, rgba(127, 127, 127, 0.18));
+  background: var(--color-background-wash, rgba(127, 127, 127, 0.06));
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.radan-slot-tile[data-state="decode"] {
+  border-color: var(--color-status-success, #16a34a);
+  background: rgba(22, 163, 74, 0.1);
+}
+
+.radan-slot-tile[data-state="prefill"] {
+  border-color: var(--color-status-warning, #d97706);
+  background: rgba(217, 119, 6, 0.1);
+}
+
+.radan-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 18px;
+}
+
+.radan-goal-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 18px;
+}
+
+.radan-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 18px;
+}
+
+.radan-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+  gap: 24px;
+}
+
+.radan-stream-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-left: 6px;
+  background: var(--color-accent, #0a7);
+  animation: radanPulse 0.9s ease-in-out infinite;
+}
+
+@keyframes radanPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}

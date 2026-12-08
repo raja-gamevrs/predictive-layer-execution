@@ -1,0 +1,711 @@
+{
+  "model": "G:\\models\\unsloth\\Qwen4-35B-A3B-GGUF\\UD-Q4_K_M\\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "base_vram": {
+    "free_gb": 9.5322265625,
+    "total_gb": 31.81585693359375,
+    "used_gb": 22.28363037109375,
+    "torch_alloc_gb": 19.177330017089844,
+    "torch_reserved_gb": 19.423828125
+  },
+  "host_ram": {
+    "total_gb": 63.78,
+    "avail_gb": 24.4,
+    "used_gb": 39.37
+  },
+  "parity_b1_vs_b4_int8": {
+    "kv_mode": "int8",
+    "prompt_len": 17,
+    "n_gen_per_stream": 32,
+    "total_tokens": 128,
+    "b1_vs_b4_graph_select_mismatches": 19,
+    "b1_vs_b4_graph_tidal_mismatches": 19,
+    "b1_vs_b4_mismatches": 19,
+    "samples": [
+      "def binary_search(arr, target):\n    left, right = 0, len(arr) - 1\n    while left <= right:\n        mid",
+      ".\n\nStandard softmax attention computes pairwise interactions between all tokens in a sequence, resulting in a quadratic ",
+      "ups per month for the last 12 months, returning month_start, month_label, and signups.\n\nThe query uses a CTE to generate",
+      " 3 x16 in 1.2 ms. What is the effective bandwidth? Is this close to the theoretical maximum?Here is a step-by-step"
+    ]
+  },
+  "sweep_256k_int4": {
+    "kv_mode": "int4",
+    "runs": [
+      {
+        "batch_size": 1,
+        "cpu_kv_gb": 1.407,
+        "gpu_kv_gb": 0.095,
+        "vram": {
+          "free_gb": 9.2666015625,
+          "total_gb": 31.81585693359375,
+          "used_gb": 22.54925537109375,
+          "torch_alloc_gb": 19.42792272567749,
+          "torch_reserved_gb": 19.689453125
+        },
+        "host_ram": {
+          "total_gb": 63.78,
+          "avail_gb": 25.12,
+          "used_gb": 38.65
+        },
+        "tidal_graph_r4": {
+          "batch_size": 1,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 4,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.4092,
+          "step_ms": 8.524,
+          "agg_tps": 117.31,
+          "per_stream_tps": 117.31,
+          "hits": 8160,
+          "misses": 0,
+          "hit_rate": 1.0
+        },
+        "boxed_exact_r1": {
+          "batch_size": 1,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 1,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.4312,
+          "step_ms": 8.983,
+          "agg_tps": 111.33,
+          "per_stream_tps": 111.33,
+          "hits": 32640,
+          "misses": 0,
+          "hit_rate": 1.0
+        }
+      },
+      {
+        "batch_size": 2,
+        "cpu_kv_gb": 2.814,
+        "gpu_kv_gb": 0.19,
+        "vram": {
+          "free_gb": 8.9716796875,
+          "total_gb": 31.81585693359375,
+          "used_gb": 22.84417724609375,
+          "torch_alloc_gb": 19.5846905708313,
+          "torch_reserved_gb": 19.984375
+        },
+        "host_ram": {
+          "total_gb": 63.78,
+          "avail_gb": 22.92,
+          "used_gb": 40.85
+        },
+        "tidal_graph_r4": {
+          "batch_size": 2,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 4,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.5205,
+          "step_ms": 10.843,
+          "agg_tps": 184.45,
+          "per_stream_tps": 92.23,
+          "hits": 16320,
+          "misses": 0,
+          "hit_rate": 1.0
+        },
+        "boxed_exact_r1": {
+          "batch_size": 2,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 1,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.5894,
+          "step_ms": 12.279,
+          "agg_tps": 162.88,
+          "per_stream_tps": 81.44,
+          "hits": 65280,
+          "misses": 0,
+          "hit_rate": 1.0
+        }
+      },
+      {
+        "batch_size": 4,
+        "cpu_kv_gb": 5.628,
+        "gpu_kv_gb": 0.379,
+        "vram": {
+          "free_gb": 8.5419921875,
+          "total_gb": 31.81585693359375,
+          "used_gb": 23.27386474609375,
+          "torch_alloc_gb": 19.897634029388428,
+          "torch_reserved_gb": 20.4140625
+        },
+        "host_ram": {
+          "total_gb": 63.78,
+          "avail_gb": 20.83,
+          "used_gb": 42.94
+        },
+        "tidal_graph_r4": {
+          "batch_size": 4,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 4,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.6362,
+          "step_ms": 13.255,
+          "agg_tps": 301.78,
+          "per_stream_tps": 75.44,
+          "hits": 32640,
+          "misses": 0,
+          "hit_rate": 1.0
+        },
+        "boxed_exact_r1": {
+          "batch_size": 4,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 1,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.5863,
+          "step_ms": 12.215,
+          "agg_tps": 327.45,
+          "per_stream_tps": 81.86,
+          "hits": 130560,
+          "misses": 0,
+          "hit_rate": 1.0
+        }
+      },
+      {
+        "batch_size": 8,
+        "cpu_kv_gb": 11.255,
+        "gpu_kv_gb": 0.759,
+        "vram": {
+          "free_gb": 6.6214447021484375,
+          "total_gb": 31.81585693359375,
+          "used_gb": 25.194412231445312,
+          "torch_alloc_gb": 20.523608684539795,
+          "torch_reserved_gb": 21.2578125
+        },
+        "host_ram": {
+          "total_gb": 63.78,
+          "avail_gb": 15.15,
+          "used_gb": 48.62
+        },
+        "tidal_graph_r4": {
+          "batch_size": 8,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 4,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.9415,
+          "step_ms": 19.614,
+          "agg_tps": 407.87,
+          "per_stream_tps": 50.98,
+          "hits": 65280,
+          "misses": 0,
+          "hit_rate": 1.0
+        },
+        "boxed_exact_r1": {
+          "batch_size": 8,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 1,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.8676,
+          "step_ms": 18.076,
+          "agg_tps": 442.59,
+          "per_stream_tps": 55.32,
+          "hits": 261120,
+          "misses": 0,
+          "hit_rate": 1.0
+        }
+      },
+      {
+        "batch_size": 12,
+        "cpu_kv_gb": 16.883,
+        "gpu_kv_gb": 1.138,
+        "vram": {
+          "free_gb": 5.7230072021484375,
+          "total_gb": 31.81585693359375,
+          "used_gb": 26.092849731445312,
+          "torch_alloc_gb": 21.149129390716553,
+          "torch_reserved_gb": 22.15625
+        },
+        "host_ram": {
+          "total_gb": 63.78,
+          "avail_gb": 9.49,
+          "used_gb": 54.29
+        },
+        "tidal_graph_r4": {
+          "batch_size": 12,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 4,
+          "use_cuda_graph": true,
+          "elapsed_s": 1.1198,
+          "step_ms": 23.33,
+          "agg_tps": 514.36,
+          "per_stream_tps": 42.86,
+          "hits": 97920,
+          "misses": 0,
+          "hit_rate": 1.0
+        },
+        "boxed_exact_r1": {
+          "batch_size": 12,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 1,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.9601,
+          "step_ms": 20.001,
+          "agg_tps": 599.97,
+          "per_stream_tps": 50.0,
+          "hits": 391680,
+          "misses": 0,
+          "hit_rate": 1.0
+        }
+      },
+      {
+        "batch_size": 14,
+        "cpu_kv_gb": 19.697,
+        "gpu_kv_gb": 1.328,
+        "vram": {
+          "free_gb": 5.285270690917969,
+          "total_gb": 31.81585693359375,
+          "used_gb": 26.53058624267578,
+          "torch_alloc_gb": 21.46424102783203,
+          "torch_reserved_gb": 22.578125
+        },
+        "host_ram": {
+          "total_gb": 63.78,
+          "avail_gb": 4.83,
+          "used_gb": 58.95
+        },
+        "tidal_graph_r4": {
+          "batch_size": 14,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 4,
+          "use_cuda_graph": true,
+          "elapsed_s": 1.2669,
+          "step_ms": 26.393,
+          "agg_tps": 530.44,
+          "per_stream_tps": 37.89,
+          "hits": 114240,
+          "misses": 0,
+          "hit_rate": 1.0
+        },
+        "boxed_exact_r1": {
+          "batch_size": 14,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 1,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.9966,
+          "step_ms": 20.762,
+          "agg_tps": 674.31,
+          "per_stream_tps": 48.16,
+          "hits": 456960,
+          "misses": 0,
+          "hit_rate": 1.0
+        }
+      },
+      {
+        "batch_size": 15,
+        "cpu_kv_gb": 21.104,
+        "gpu_kv_gb": 1.423,
+        "vram": {
+          "free_gb": 5.1193084716796875,
+          "total_gb": 31.81585693359375,
+          "used_gb": 26.696548461914062,
+          "torch_alloc_gb": 21.62083339691162,
+          "torch_reserved_gb": 22.7890625
+        },
+        "host_ram": {
+          "total_gb": 63.78,
+          "avail_gb": 5.25,
+          "used_gb": 58.53
+        },
+        "tidal_graph_r4": {
+          "batch_size": 15,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 4,
+          "use_cuda_graph": true,
+          "elapsed_s": 1.2392,
+          "step_ms": 25.817,
+          "agg_tps": 581.01,
+          "per_stream_tps": 38.73,
+          "hits": 122400,
+          "misses": 0,
+          "hit_rate": 1.0
+        },
+        "boxed_exact_r1": {
+          "batch_size": 15,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 1,
+          "use_cuda_graph": true,
+          "elapsed_s": 1.118,
+          "step_ms": 23.292,
+          "agg_tps": 644.0,
+          "per_stream_tps": 42.93,
+          "hits": 489600,
+          "misses": 0,
+          "hit_rate": 1.0
+        }
+      },
+      {
+        "batch_size": 16,
+        "cpu_kv_gb": 22.511,
+        "gpu_kv_gb": 1.517,
+        "vram": {
+          "free_gb": 4.9083709716796875,
+          "total_gb": 31.81585693359375,
+          "used_gb": 26.907485961914062,
+          "torch_alloc_gb": 21.77585220336914,
+          "torch_reserved_gb": 23.0
+        },
+        "host_ram": {
+          "total_gb": 63.78,
+          "avail_gb": 3.81,
+          "used_gb": 59.97
+        },
+        "tidal_graph_r4": {
+          "batch_size": 16,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 4,
+          "use_cuda_graph": true,
+          "elapsed_s": 1.4207,
+          "step_ms": 29.597,
+          "agg_tps": 540.59,
+          "per_stream_tps": 33.79,
+          "hits": 130560,
+          "misses": 0,
+          "hit_rate": 1.0
+        },
+        "boxed_exact_r1": {
+          "batch_size": 16,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 1,
+          "use_cuda_graph": true,
+          "elapsed_s": 1.2254,
+          "step_ms": 25.529,
+          "agg_tps": 626.74,
+          "per_stream_tps": 39.17,
+          "hits": 522240,
+          "misses": 0,
+          "hit_rate": 1.0
+        }
+      }
+    ],
+    "stop_reason": "Host RAM ceiling at B=18: avail 26.38G - est 25.32G < 3.50G"
+  },
+  "sweep_256k_int8": {
+    "kv_mode": "int8",
+    "runs": [
+      {
+        "batch_size": 1,
+        "cpu_kv_gb": 2.658,
+        "gpu_kv_gb": 0.109,
+        "vram": {
+          "free_gb": 9.2666015625,
+          "total_gb": 31.81585693359375,
+          "used_gb": 22.54925537109375,
+          "torch_alloc_gb": 19.44372320175171,
+          "torch_reserved_gb": 19.689453125
+        },
+        "host_ram": {
+          "total_gb": 63.78,
+          "avail_gb": 23.71,
+          "used_gb": 40.07
+        },
+        "tidal_graph_r4": {
+          "batch_size": 1,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 4,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.457,
+          "step_ms": 9.521,
+          "agg_tps": 105.03,
+          "per_stream_tps": 105.03,
+          "hits": 8160,
+          "misses": 0,
+          "hit_rate": 1.0
+        },
+        "boxed_exact_r1": {
+          "batch_size": 1,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 1,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.4797,
+          "step_ms": 9.995,
+          "agg_tps": 100.05,
+          "per_stream_tps": 100.05,
+          "hits": 32640,
+          "misses": 0,
+          "hit_rate": 1.0
+        }
+      },
+      {
+        "batch_size": 2,
+        "cpu_kv_gb": 5.315,
+        "gpu_kv_gb": 0.219,
+        "vram": {
+          "free_gb": 8.9716796875,
+          "total_gb": 31.81585693359375,
+          "used_gb": 22.84417724609375,
+          "torch_alloc_gb": 19.61545991897583,
+          "torch_reserved_gb": 19.984375
+        },
+        "host_ram": {
+          "total_gb": 63.78,
+          "avail_gb": 21.05,
+          "used_gb": 42.72
+        },
+        "tidal_graph_r4": {
+          "batch_size": 2,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 4,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.5185,
+          "step_ms": 10.802,
+          "agg_tps": 185.14,
+          "per_stream_tps": 92.57,
+          "hits": 16320,
+          "misses": 0,
+          "hit_rate": 1.0
+        },
+        "boxed_exact_r1": {
+          "batch_size": 2,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 1,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.4994,
+          "step_ms": 10.404,
+          "agg_tps": 192.23,
+          "per_stream_tps": 96.12,
+          "hits": 65280,
+          "misses": 0,
+          "hit_rate": 1.0
+        }
+      },
+      {
+        "batch_size": 4,
+        "cpu_kv_gb": 10.63,
+        "gpu_kv_gb": 0.438,
+        "vram": {
+          "free_gb": 8.4833984375,
+          "total_gb": 31.81585693359375,
+          "used_gb": 23.33245849609375,
+          "torch_alloc_gb": 19.960011959075928,
+          "torch_reserved_gb": 20.47265625
+        },
+        "host_ram": {
+          "total_gb": 63.78,
+          "avail_gb": 15.71,
+          "used_gb": 48.06
+        },
+        "tidal_graph_r4": {
+          "batch_size": 4,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 4,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.6153,
+          "step_ms": 12.819,
+          "agg_tps": 312.03,
+          "per_stream_tps": 78.01,
+          "hits": 32640,
+          "misses": 0,
+          "hit_rate": 1.0
+        },
+        "boxed_exact_r1": {
+          "batch_size": 4,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 1,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.6007,
+          "step_ms": 12.514,
+          "agg_tps": 319.65,
+          "per_stream_tps": 79.91,
+          "hits": 130560,
+          "misses": 0,
+          "hit_rate": 1.0
+        }
+      },
+      {
+        "batch_size": 6,
+        "cpu_kv_gb": 15.945,
+        "gpu_kv_gb": 0.657,
+        "vram": {
+          "free_gb": 8.0361328125,
+          "total_gb": 31.81585693359375,
+          "used_gb": 23.77972412109375,
+          "torch_alloc_gb": 20.304148197174072,
+          "torch_reserved_gb": 20.919921875
+        },
+        "host_ram": {
+          "total_gb": 63.78,
+          "avail_gb": 10.37,
+          "used_gb": 53.41
+        },
+        "tidal_graph_r4": {
+          "batch_size": 6,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 4,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.8709,
+          "step_ms": 18.144,
+          "agg_tps": 330.68,
+          "per_stream_tps": 55.11,
+          "hits": 48960,
+          "misses": 0,
+          "hit_rate": 1.0
+        },
+        "boxed_exact_r1": {
+          "batch_size": 6,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 1,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.7153,
+          "step_ms": 14.901,
+          "agg_tps": 402.65,
+          "per_stream_tps": 67.11,
+          "hits": 195840,
+          "misses": 0,
+          "hit_rate": 1.0
+        }
+      },
+      {
+        "batch_size": 7,
+        "cpu_kv_gb": 18.603,
+        "gpu_kv_gb": 0.766,
+        "vram": {
+          "free_gb": 6.7366790771484375,
+          "total_gb": 31.81585693359375,
+          "used_gb": 25.079177856445312,
+          "torch_alloc_gb": 20.479126453399658,
+          "torch_reserved_gb": 21.142578125
+        },
+        "host_ram": {
+          "total_gb": 63.78,
+          "avail_gb": 7.72,
+          "used_gb": 56.06
+        },
+        "tidal_graph_r4": {
+          "batch_size": 7,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 4,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.8777,
+          "step_ms": 18.286,
+          "agg_tps": 382.8,
+          "per_stream_tps": 54.69,
+          "hits": 57120,
+          "misses": 0,
+          "hit_rate": 1.0
+        },
+        "boxed_exact_r1": {
+          "batch_size": 7,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 1,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.7808,
+          "step_ms": 16.268,
+          "agg_tps": 430.3,
+          "per_stream_tps": 61.47,
+          "hits": 228480,
+          "misses": 0,
+          "hit_rate": 1.0
+        }
+      },
+      {
+        "batch_size": 8,
+        "cpu_kv_gb": 21.26,
+        "gpu_kv_gb": 0.876,
+        "vram": {
+          "free_gb": 6.5289154052734375,
+          "total_gb": 31.81585693359375,
+          "used_gb": 25.286941528320312,
+          "torch_alloc_gb": 20.649341106414795,
+          "torch_reserved_gb": 21.369140625
+        },
+        "host_ram": {
+          "total_gb": 63.78,
+          "avail_gb": 5.0,
+          "used_gb": 58.77
+        },
+        "tidal_graph_r4": {
+          "batch_size": 8,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 4,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.8883,
+          "step_ms": 18.507,
+          "agg_tps": 432.26,
+          "per_stream_tps": 54.03,
+          "hits": 65280,
+          "misses": 0,
+          "hit_rate": 1.0
+        },
+        "boxed_exact_r1": {
+          "batch_size": 8,
+          "context_pos": 262080,
+          "n_steps": 48,
+          "reselect_every": 1,
+          "use_cuda_graph": true,
+          "elapsed_s": 0.7418,
+          "step_ms": 15.455,
+          "agg_tps": 517.63,
+          "per_stream_tps": 64.7,
+          "hits": 261120,
+          "misses": 0,
+          "hit_rate": 1.0
+        }
+      }
+    ],
+    "stop_reason": "Host RAM ceiling at B=9: avail 25.05G - est 23.92G < 3.50G"
+  },
+  "cold_recall_stress_256k": [
+    {
+      "batch_size": 4,
+      "kv_mode": "int4",
+      "cold_step_ms": 396.01,
+      "cold_agg_tps": 10.1,
+      "cold_misses": 800,
+      "cold_hits": 1920,
+      "warm_next_step_ms": 93.69,
+      "warm_next_agg_tps": 42.69,
+      "warm_next_misses": 0
+    },
+    {
+      "batch_size": 12,
+      "kv_mode": "int4",
+      "cold_step_ms": 236.1,
+      "cold_agg_tps": 50.83,
+      "cold_misses": 2400,
+      "cold_hits": 5760,
+      "warm_next_step_ms": 106.24,
+      "warm_next_agg_tps": 112.95,
+      "warm_next_misses": 0
+    }
+  ],
+  "summary": {
+    "max_batch_256k_int4": 16,
+    "max_batch_256k_int8": 8,
+    "best_agg_int4": {
+      "batch_size": 15,
+      "agg_tps": 581.01,
+      "per_stream_tps": 38.73
+    },
+    "best_agg_int8": {
+      "batch_size": 8,
+      "agg_tps": 432.26,
+      "per_stream_tps": 54.03
+    }
+  }
+}

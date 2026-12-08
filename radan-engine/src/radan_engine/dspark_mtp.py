@@ -483,6 +483,8 @@ class Inkling2DSparkRunner:
         adaptive: bool = False,
         probe_every: int = 32,
         min_round_tokens: float = 2.1,
+        on_tokens=None,
+        stop_event=None,
     ) -> dict:
         """Prefill `prompt_ids` and generate `max_new` exact greedy tokens using DSpark + Inkling2."""
         assert 1 <= n_draft < self.drafter.block_size
@@ -508,6 +510,8 @@ class Inkling2DSparkRunner:
             adaptive=adaptive,
             probe_every=probe_every,
             min_round_tokens=min_round_tokens,
+            on_tokens=on_tokens,
+            stop_event=stop_event,
         )
 
     def _run_decode_loop(
@@ -522,11 +526,15 @@ class Inkling2DSparkRunner:
         adaptive: bool,
         probe_every: int,
         min_round_tokens: float,
+        on_tokens=None,
+        stop_event=None,
     ) -> dict:
         assert 1 <= n_draft < self.drafter.block_size
 
         generated = [first_tok]
-        if max_new <= 1 or (stop_tokens and first_tok in stop_tokens):
+        if on_tokens is not None and max_new >= 1:
+            on_tokens([first_tok])
+        if max_new <= 1 or (stop_tokens and first_tok in stop_tokens) or (stop_event is not None and stop_event.is_set()):
             return {
                 "tokens": generated,
                 "rounds": 0,
@@ -557,6 +565,8 @@ class Inkling2DSparkRunner:
         torch.cuda.synchronize()
         t_dec0 = time.perf_counter()
         while len(generated) < max_new:
+            if stop_event is not None and stop_event.is_set():
+                break
             if adaptive and plain_streak > 0 and plain_streak <= probe_every:
                 p_replay, p_tok, p_tap = self._step_cache["plain"]
                 p_tok.copy_(st["cand_ids"][:1])
@@ -567,6 +577,8 @@ class Inkling2DSparkRunner:
                 plain_steps += 1
                 plain_streak += 1
                 generated.append(nxt)
+                if on_tokens is not None:
+                    on_tokens([nxt])
                 if plain_streak > probe_every:
                     plain_streak = 0
                 if stop_tokens and nxt in stop_tokens:
@@ -586,11 +598,15 @@ class Inkling2DSparkRunner:
 
             hit_stop = False
             need = max_new - len(generated)
+            emitted_slice: list[int] = []
             for t in toks[:need]:
                 generated.append(t)
+                emitted_slice.append(t)
                 if stop_tokens and t in stop_tokens:
                     hit_stop = True
                     break
+            if on_tokens is not None and emitted_slice:
+                on_tokens(emitted_slice)
             if hit_stop:
                 break
         torch.cuda.synchronize()

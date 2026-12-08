@@ -1,0 +1,68 @@
+{
+  "model": "G:\\models\\unsloth\\Qwen4-35B-A3B-GGUF\\UD-Q4_K_M\\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "kv_mode": "bf16",
+  "dense_quant": "fp8_row",
+  "vram_stats": {
+    "free_gb": 6.702980041503906,
+    "total_gb": 31.81585693359375,
+    "used_gb": 25.112876892089844,
+    "torch_alloc_gb": 20.606152057647705,
+    "torch_reserved_gb": 21.244140625
+  },
+  "sample": "I need a very concise explanation of how Gated DeltaNet combines with sparse attention in the Qwen3-Next architecture. I will provide exactly 3 sentences",
+  "exactness": {
+    "batch_invariant_k2_mismatches": 0,
+    "plain": {
+      "violations": 0,
+      "near_ties": 1,
+      "graph_mismatches": 0,
+      "tokens_per_s": 139.88
+    },
+    "spec_k2_graph_mismatches": 0,
+    "k=2": {
+      "violations": 0,
+      "near_ties": 1,
+      "match_plain": "2/32",
+      "accept_rate": 0.5161,
+      "tokens_per_s": 46.52
+    },
+    "k=3": {
+      "violations": 0,
+      "near_ties": 3,
+      "match_plain": "2/32",
+      "accept_rate": 0.5882,
+      "tokens_per_s": 75.09
+    },
+    "k=4": {
+      "violations": 1,
+      "near_ties": 1,
+      "match_plain": "18/32",
+      "accept_rate": 0.3462,
+      "tokens_per_s": 73.78
+    },
+    "adaptive": {
+      "violations": 0,
+      "near_ties": 3,
+      "match_plain": "2/32",
+      "accept_rate": 0.5882,
+      "tokens_per_s": 220.96
+    }
+  },
+  "contexts": {
+    "2048": {
+      "plain_tps": 128.09,
+      "plain_prefill_s": 0.671,
+      "prefill_tps": 3053.6,
+      "adaptive_mtp_tps": 192.8,
+      "adaptive_accept_rate": 0.6212,
+      "adaptive_prefill_s": 0.671,
+      "violations": 0,
+      "near_ties": 0,
+      "match_plain": "64/64"
+    }
+  },
+  "prose_2048": {
+    "adaptive_mtp_tps": 246.82,
+    "adaptive_accept_rate": 0.7895
+  }
+}

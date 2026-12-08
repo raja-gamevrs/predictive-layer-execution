@@ -113,7 +113,14 @@ class AdaptiveSpecRunner:
                 return probe_k, True
         return best_k, False
 
-    def run(self, target_n_out: int, reset_ema: bool = True) -> AdaptiveStats:
+    def run(
+        self,
+        target_n_out: int,
+        reset_ema: bool = True,
+        on_tokens=None,
+        stop_event=None,
+        eos_set: set[int] | None = None,
+    ) -> AdaptiveStats:
         """Execute rounds until `n_out >= target_n_out`. Assumes buffers were just reset."""
         if reset_ema:
             self.reset_ema()
@@ -126,7 +133,24 @@ class AdaptiveSpecRunner:
         prev_acc = int(h0.accepted)
         cur_n = int(h0.n_out)
 
+        if on_tokens is not None and cur_n > 0:
+            init_toks = h0.out[:min(cur_n, target_n_out)].tolist()
+            if eos_set:
+                cut = next((i for i, t in enumerate(init_toks) if t in eos_set), None)
+                if cut is not None:
+                    on_tokens(init_toks[:cut + 1])
+                    return AdaptiveStats(
+                        total_tokens=cut + 1,
+                        rounds_by_k=rounds_by_k,
+                        accepted_by_k=accepted_by_k,
+                        probes=probes,
+                    )
+            if init_toks:
+                on_tokens(init_toks)
+
         while cur_n < target_n_out:
+            if stop_event is not None and stop_event.is_set():
+                break
             k, is_probe = self.choose_k(plain_streak, last_conf)
             if is_probe:
                 probes += 1
@@ -136,6 +160,19 @@ class AdaptiveSpecRunner:
             new_n = int(h.n_out)
             new_acc = int(h.accepted)
             rounds_by_k[k] += 1
+            if new_n > cur_n:
+                step_toks = h.out[cur_n:min(new_n, target_n_out)].tolist()
+                if eos_set:
+                    cut = next((i for i, t in enumerate(step_toks) if t in eos_set), None)
+                    if cut is not None:
+                        if on_tokens is not None:
+                            on_tokens(step_toks[:cut + 1])
+                        cur_n = cur_n + cut + 1
+                        if k > 0:
+                            accepted_by_k[k] += max(0, new_acc - prev_acc)
+                        break
+                if on_tokens is not None and step_toks:
+                    on_tokens(step_toks)
             if k == 0:
                 plain_streak += 1
                 last_conf = None

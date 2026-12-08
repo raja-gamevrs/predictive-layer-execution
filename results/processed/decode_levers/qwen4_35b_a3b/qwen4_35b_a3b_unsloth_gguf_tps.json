@@ -1,0 +1,90 @@
+{
+  "model": "G:\\models\\unsloth\\Qwen4-35B-A3B-GGUF\\UD-Q4_K_M\\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "kv_mode": "int8",
+  "dense_quant": "fp8_row",
+  "vram_stats": {
+    "free_gb": 5.213539123535156,
+    "total_gb": 31.81585693359375,
+    "used_gb": 26.602317810058594,
+    "torch_alloc_gb": 22.153713703155518,
+    "torch_reserved_gb": 22.71875
+  },
+  "sample": "I need to understand the architectural relationship between Gated DeltaNet and sparse attention mechanisms in modern transformer models. Specifically, I want to know if they are used together",
+  "exactness": {
+    "batch_invariant_k2_mismatches": 0,
+    "plain": {
+      "violations": 0,
+      "near_ties": 3,
+      "graph_mismatches": 0,
+      "tokens_per_s": 131.54
+    },
+    "spec_k2_graph_mismatches": 0,
+    "k=2": {
+      "violations": 1,
+      "near_ties": 3,
+      "match_plain": "5/32",
+      "accept_rate": 0.4545,
+      "tokens_per_s": 42.91
+    },
+    "k=3": {
+      "violations": 0,
+      "near_ties": 1,
+      "match_plain": "4/32",
+      "accept_rate": 0.4048,
+      "tokens_per_s": 60.84
+    },
+    "k=4": {
+      "violations": 0,
+      "near_ties": 3,
+      "match_plain": "26/32",
+      "accept_rate": 0.36,
+      "tokens_per_s": 53.25
+    },
+    "adaptive": {
+      "violations": 0,
+      "near_ties": 1,
+      "match_plain": "4/32",
+      "accept_rate": 0.3902,
+      "tokens_per_s": 122.13
+    }
+  },
+  "contexts": {
+    "2048": {
+      "plain_tps": 122.0,
+      "plain_prefill_s": 0.695,
+      "prefill_tps": 2946.0,
+      "adaptive_mtp_tps": 178.9,
+      "adaptive_accept_rate": 0.6562,
+      "adaptive_prefill_s": 0.695,
+      "violations": 0,
+      "near_ties": 0,
+      "match_plain": "64/64"
+    },
+    "32768": {
+      "plain_tps": 114.99,
+      "plain_prefill_s": 11.948,
+      "prefill_tps": 2742.6,
+      "adaptive_mtp_tps": 138.82,
+      "adaptive_accept_rate": 0.527,
+      "adaptive_prefill_s": 11.948,
+      "violations": 0,
+      "near_ties": 0,
+      "match_plain": "64/64"
+    },
+    "131072": {
+      "plain_tps": 115.74,
+      "plain_prefill_s": 54.217,
+      "prefill_tps": 2417.6,
+      "adaptive_mtp_tps": 153.73,
+      "adaptive_accept_rate": 0.5342,
+      "adaptive_prefill_s": 54.217,
+      "violations": 0,
+      "near_ties": 0,
+      "match_plain": "64/64"
+    }
+  },
+  "prose_2048": {
+    "adaptive_mtp_tps": 234.61,
+    "adaptive_accept_rate": 0.8846
+  }
+}

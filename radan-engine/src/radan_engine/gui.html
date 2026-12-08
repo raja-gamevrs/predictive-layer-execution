@@ -1,0 +1,1531 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Radan Engine · Control &amp; Studio</title>
+<style>
+  :root {
+    --st-font: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --st-mono: ui-monospace, "SF Mono", "Cascadia Code", Consolas, "Liberation Mono", monospace;
+    --st-ease: cubic-bezier(.4, 0, .2, 1);
+    --st-t-fast: 140ms;
+    --st-t-med: 220ms;
+
+    --st-bg: #f9fafb;
+    --st-surface: #ffffff;
+    --st-surface-2: #f3f5f8;
+    --st-ink: #221e1f;
+    --st-ink-soft: #3a3d42;
+    --st-muted: #676d75;
+    --st-trace: #808690;
+    --st-hairline: rgba(15, 23, 42, 0.08);
+    --st-hairline-strong: rgba(15, 23, 42, 0.14);
+
+    --st-accent: #10b981;
+    --st-accent-hover: #059669;
+    --st-accent-ink: #ffffff;
+    --st-accent-tint: rgba(16, 185, 129, 0.11);
+    --st-accent-text: #047857;
+
+    --st-info: #0284c7;
+    --st-info-tint: rgba(2, 132, 199, 0.10);
+    --st-warn: #d97706;
+    --st-warn-tint: rgba(217, 119, 6, 0.12);
+    --st-danger: #dc2626;
+    --st-danger-tint: rgba(220, 38, 38, 0.10);
+    --st-violet: #6366f1;
+
+    --st-nav-material: rgba(255, 255, 255, 0.72);
+    --st-glass-material: rgba(255, 255, 255, 0.78);
+    --st-fill-soft: rgba(15, 23, 42, 0.045);
+    --st-fill-hover: rgba(15, 23, 42, 0.08);
+    --st-ambient-warm: rgba(16, 185, 129, 0.065);
+    --st-ambient-cool: rgba(14, 165, 233, 0.045);
+
+    --st-sh-card: 0 12px 24px -12px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.05);
+    --st-sh-float: 0 16px 36px -10px rgba(15, 23, 42, 0.12), 0 2px 8px rgba(15, 23, 42, 0.06);
+    --st-code-bg: #161b22;
+    --st-code-ink: #e6edf3;
+    color-scheme: light;
+  }
+
+  html[data-theme="dark"] {
+    --st-bg: #0e1113;
+    --st-surface: #161a1d;
+    --st-surface-2: #1d2227;
+    --st-ink: #eef1f3;
+    --st-ink-soft: #c7cdd3;
+    --st-muted: #8e979f;
+    --st-trace: #78828c;
+    --st-hairline: rgba(255, 255, 255, 0.07);
+    --st-hairline-strong: rgba(255, 255, 255, 0.14);
+
+    --st-accent: #34d399;
+    --st-accent-hover: #4ade80;
+    --st-accent-ink: #052e20;
+    --st-accent-tint: rgba(52, 211, 153, 0.14);
+    --st-accent-text: #4ade80;
+
+    --st-info: #38bdf8;
+    --st-info-tint: rgba(56, 189, 248, 0.14);
+    --st-warn: #fbbf24;
+    --st-warn-tint: rgba(251, 191, 36, 0.14);
+    --st-danger: #f87171;
+    --st-danger-tint: rgba(248, 113, 113, 0.14);
+    --st-violet: #818cf8;
+
+    --st-nav-material: rgba(22, 26, 29, 0.72);
+    --st-glass-material: rgba(22, 26, 29, 0.78);
+    --st-fill-soft: rgba(255, 255, 255, 0.055);
+    --st-fill-hover: rgba(255, 255, 255, 0.10);
+    --st-ambient-warm: rgba(52, 211, 153, 0.055);
+    --st-ambient-cool: rgba(56, 189, 248, 0.04);
+
+    --st-sh-card: 0 12px 24px -12px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.35);
+    --st-sh-float: 0 18px 40px -10px rgba(0, 0, 0, 0.6), 0 2px 10px rgba(0, 0, 0, 0.45);
+    --st-code-bg: #0a0d10;
+    --st-code-ink: #e6edf3;
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+  *::-webkit-scrollbar { width: 6px; height: 6px; }
+  *::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb { background: var(--st-hairline-strong); border-radius: 9999px; }
+
+  html, body {
+    height: 100%; margin: 0; font-family: var(--st-font); font-size: 14px; line-height: 1.5;
+    color: var(--st-ink); background-color: var(--st-bg);
+    background-image:
+      radial-gradient(125% 95% at 0% 0%, var(--st-ambient-warm), transparent 55%),
+      radial-gradient(85% 65% at 100% 100%, var(--st-ambient-cool), transparent 52%);
+    background-attachment: fixed;
+  }
+  button, input, select, textarea { font-family: inherit; color: inherit; }
+
+  /* Shell layout */
+  .shell { display: flex; height: 100vh; overflow: hidden; }
+  .shell.focus-mode .nav { display: none; }
+  .shell.focus-mode .main__head { display: none; }
+  .focusbar {
+    display: none; position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 40;
+    background: var(--st-glass-material); backdrop-filter: blur(18px) saturate(160%);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    border: 1px solid var(--st-hairline); box-shadow: var(--st-sh-float);
+    border-radius: 9999px; padding: 6px 14px; align-items: center; gap: 12px; font-size: 12.5px;
+  }
+  .shell.focus-mode .focusbar { display: flex; }
+
+  /* Frosted Left Navigation Rail (control layer) */
+  .nav {
+    width: 258px; flex-shrink: 0; display: flex; flex-direction: column;
+    background: var(--st-nav-material);
+    backdrop-filter: blur(20px) saturate(160%); -webkit-backdrop-filter: blur(20px) saturate(160%);
+    border-right: 1px solid var(--st-hairline);
+    padding: 14px 12px; gap: 12px; z-index: 10;
+  }
+  .brand { display: flex; align-items: center; justify-content: space-between; padding: 2px 6px; }
+  .brand__left { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 15px; letter-spacing: -0.2px; }
+  .brand__mark {
+    width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center;
+    background: var(--st-accent); color: var(--st-accent-ink); font-weight: 800; font-size: 13px;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.3);
+  }
+  .nav__items { display: flex; flex-direction: column; gap: 3px; }
+  .nav__item {
+    border: none; background: transparent; color: var(--st-muted); text-align: left;
+    padding: 8px 12px; border-radius: 9999px; cursor: pointer; font-weight: 600; font-size: 13.5px;
+    display: flex; align-items: center; justify-content: space-between;
+    transition: background var(--st-t-fast) var(--st-ease), color var(--st-t-fast) var(--st-ease);
+  }
+  .nav__item:hover { background: var(--st-fill-soft); color: var(--st-ink); }
+  .nav__item.active { background: var(--st-fill-hover); color: var(--st-ink); }
+  .nav__section-lbl { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; color: var(--st-muted); padding: 4px 10px 0; }
+  .nav__scroll {
+    flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px;
+    mask-image: linear-gradient(to bottom, transparent, black 10px, black calc(100% - 12px), transparent);
+    -webkit-mask-image: linear-gradient(to bottom, transparent, black 10px, black calc(100% - 12px), transparent);
+    padding: 6px 0;
+  }
+  .chat-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 7px 11px; border-radius: 9999px; cursor: pointer; font-size: 13px; color: var(--st-muted);
+    transition: background var(--st-t-fast) var(--st-ease);
+  }
+  .chat-row:hover { background: var(--st-fill-soft); color: var(--st-ink); }
+  .chat-row.active { background: var(--st-fill-hover); color: var(--st-ink); font-weight: 600; }
+  .chat-row__title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .chat-row__del { border: none; background: transparent; color: var(--st-muted); cursor: pointer; padding: 0 5px; border-radius: 999px; opacity: 0.55; }
+  .chat-row__del:hover { opacity: 1; color: var(--st-danger); }
+
+  .nav__foot {
+    display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--st-hairline);
+  }
+  .status-mini {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 11px; border-radius: 14px; background: var(--st-fill-soft); font-size: 12px; cursor: pointer;
+  }
+  .status-mini:hover { background: var(--st-fill-hover); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--st-muted); flex-shrink: 0; }
+  .dot.ready { background: var(--st-accent); box-shadow: 0 0 8px var(--st-accent-tint); }
+  .dot.loading { background: var(--st-warn); animation: pulse 1.1s ease-in-out infinite; }
+  .dot.error { background: var(--st-danger); }
+  @keyframes pulse { 0%,100%{ opacity: 1; } 50%{ opacity: 0.35; } }
+
+  /* Soft-wash & capsule controls (NO outline soup) */
+  .btn {
+    border: none; background: var(--st-fill-soft); color: var(--st-ink);
+    padding: 7px 14px; border-radius: 9999px; cursor: pointer; font-weight: 600; font-size: 13px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: background var(--st-t-fast) var(--st-ease), transform var(--st-t-fast) var(--st-ease), opacity var(--st-t-fast) var(--st-ease);
+  }
+  .btn:hover:not(:disabled) { background: var(--st-fill-hover); }
+  .btn:active:not(:disabled) { transform: scale(0.985); }
+  .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+  .btn--primary {
+    background: var(--st-accent); color: var(--st-accent-ink);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.28), 0 2px 10px rgba(16,185,129,0.22);
+  }
+  .btn--primary:hover:not(:disabled) { background: var(--st-accent-hover); }
+  .btn--danger { background: var(--st-danger-tint); color: var(--st-danger); }
+  .btn--sm { padding: 5px 11px; font-size: 12px; }
+  .btn--icon { width: 32px; height: 32px; padding: 0; border-radius: 9999px; }
+
+  /* Borders reserved for pickers & editable inputs */
+  .picker, input[type=text], input[type=number], input[type=password], select, textarea.field {
+    background: var(--st-surface); border: 1px solid var(--st-hairline-strong);
+    border-radius: 9999px; padding: 6px 12px; font-size: 13px; outline: none; color: var(--st-ink);
+    transition: border-color var(--st-t-fast) var(--st-ease);
+  }
+  textarea.field, .field-rect { border-radius: 12px !important; }
+  input:focus, select:focus, textarea:focus { border-color: var(--st-accent); }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 9999px;
+    background: var(--st-fill-soft); font-size: 11.5px; font-weight: 600; color: var(--st-muted);
+  }
+  .pill--accent { background: var(--st-accent-tint); color: var(--st-accent-text); }
+  .pill--info { background: var(--st-info-tint); color: var(--st-info); }
+  .pill--warn { background: var(--st-warn-tint); color: var(--st-warn); }
+  .pill--danger { background: var(--st-danger-tint); color: var(--st-danger); }
+
+  /* Main viewport */
+  .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; position: relative; }
+  .main__head {
+    position: sticky; top: 0; z-index: 8; height: 52px; padding: 0 22px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    background: var(--st-glass-material);
+    backdrop-filter: blur(16px) saturate(150%); -webkit-backdrop-filter: blur(16px) saturate(150%);
+    border-bottom: 1px solid var(--st-hairline); flex-shrink: 0;
+  }
+  .main__title { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 10px; }
+  .screen { display: none; flex: 1; overflow: hidden; flex-direction: column; }
+  .screen.active { display: flex; }
+  .scroll-page { flex: 1; overflow-y: auto; padding: 22px 26px 42px; }
+  .wrap { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+
+  /* Content Cards (NO backdrop-filter) */
+  .card {
+    background: var(--st-surface); border-radius: 20px; padding: 18px 20px;
+    box-shadow: var(--st-sh-card); border: 1px solid var(--st-hairline);
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .card__head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .card__head h2 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.2px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .muted { color: var(--st-muted); }
+
+  /* Chat Screen */
+  .chat-scroll { flex: 1; overflow-y: auto; padding: 24px 20px 180px; }
+  .chat-col { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+  .msg { display: flex; flex-direction: column; gap: 6px; }
+  .msg--user { align-items: flex-end; }
+  .msg--user .msg__bubble {
+    background: var(--st-surface); border: 1px solid var(--st-hairline); box-shadow: var(--st-sh-card);
+    border-radius: 20px 20px 6px 20px; padding: 11px 16px; max-width: 78%; line-height: 1.55;
+  }
+  .msg--assistant .msg__body { max-width: 68ch; line-height: 1.62; color: var(--st-ink); }
+  .msg__label { font-size: 11.5px; font-weight: 600; color: var(--st-muted); }
+  .msg__foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--st-muted); font-family: var(--st-mono); }
+
+  .stream-dot {
+    display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-left: 5px;
+    background: var(--st-accent); vertical-align: middle; animation: pulse 0.9s ease-in-out infinite;
+  }
+  details.think-box {
+    color: var(--st-trace); background: var(--st-fill-soft); border-radius: 14px;
+    padding: 8px 13px; margin: 4px 0 10px; font-size: 13px; max-width: 68ch;
+  }
+  details.think-box summary { cursor: pointer; font-weight: 600; color: var(--st-muted); }
+  .think-box__inner { margin-top: 6px; white-space: pre-wrap; line-height: 1.5; }
+
+  .md p { margin: 0 0 10px 0; }
+  .md p:last-child { margin-bottom: 0; }
+  .md pre {
+    position: relative; background: var(--st-code-bg); color: var(--st-code-ink);
+    border-radius: 14px; padding: 34px 14px 12px; overflow-x: auto; font-family: var(--st-mono);
+    font-size: 12.5px; line-height: 1.5; margin: 10px 0; max-width: 820px;
+  }
+  .md code { font-family: var(--st-mono); font-size: 12.5px; background: var(--st-fill-soft); padding: 1px 5px; border-radius: 6px; }
+  .md pre code { background: transparent; padding: 0; }
+  .copy-btn {
+    position: absolute; top: 8px; right: 8px; border: none; border-radius: 9999px;
+    padding: 3px 9px; font-size: 11px; font-weight: 600; cursor: pointer;
+    background: rgba(255,255,255,0.12); color: #eef1f3;
+  }
+  .copy-btn:hover { background: rgba(255,255,255,0.22); }
+
+  .jump-bottom {
+    display: none; position: absolute; bottom: 138px; left: 50%; transform: translateX(-50%); z-index: 15;
+    background: var(--st-glass-material); backdrop-filter: blur(14px); box-shadow: var(--st-sh-float);
+    border: 1px solid var(--st-hairline);
+  }
+  .jump-bottom.visible { display: inline-flex; }
+
+  /* Floating Concentric 24px Composer (control layer) */
+  .composer-dock {
+    position: absolute; bottom: 0; left: 0; right: 0; padding: 10px 20px 18px; pointer-events: none; z-index: 12;
+  }
+  .composer {
+    pointer-events: auto; max-width: 820px; margin: 0 auto;
+    background: var(--st-glass-material);
+    backdrop-filter: blur(22px) saturate(170%); -webkit-backdrop-filter: blur(22px) saturate(170%);
+    border: 1px solid var(--st-hairline-strong); border-radius: 24px;
+    padding: 10px 12px 8px; box-shadow: var(--st-sh-float);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .composer textarea {
+    width: 100%; border: none; background: transparent; resize: none; outline: none;
+    min-height: 26px; max-height: 160px; font-size: 14.5px; line-height: 1.48; padding: 2px 6px;
+  }
+  .composer__bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .composer__pop {
+    display: none; padding: 10px 12px; border-radius: 16px; background: var(--st-surface);
+    border: 1px solid var(--st-hairline); margin-bottom: 4px; gap: 10px; flex-direction: column;
+  }
+  .composer__pop.open { display: flex; }
+
+  /* Models & Intelligent Fit Studio */
+  .hw-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+  .hw-tile { background: var(--st-surface-2); border-radius: 14px; padding: 10px 13px; }
+  .hw-tile__k { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; color: var(--st-muted); }
+  .hw-tile__v { font-size: 15px; font-weight: 700; margin-top: 2px; }
+
+  .model-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(255px, 1fr)); gap: 10px; }
+  .model-card {
+    background: var(--st-surface-2); border-radius: 14px; padding: 12px 14px; cursor: pointer;
+    border: 1px solid transparent; display: flex; flex-direction: column; gap: 7px;
+    transition: border-color var(--st-t-fast) var(--st-ease), background var(--st-t-fast) var(--st-ease);
+  }
+  .model-card:hover { background: var(--st-fill-hover); }
+  .model-card.selected { border-color: var(--st-accent); background: var(--st-accent-tint); }
+  .model-card__name { font-weight: 700; font-size: 13.5px; word-break: break-word; }
+
+  .goal-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+  .goal-card {
+    background: var(--st-surface-2); border-radius: 16px; padding: 13px 14px; cursor: pointer;
+    border: 1px solid transparent; display: flex; flex-direction: column; gap: 5px; text-align: left;
+    transition: border-color var(--st-t-fast) var(--st-ease), background var(--st-t-fast) var(--st-ease);
+  }
+  .goal-card:hover:not(:disabled) { background: var(--st-fill-hover); }
+  .goal-card.active { border-color: var(--st-accent); background: var(--st-accent-tint); }
+  .goal-card:disabled { opacity: 0.45; cursor: not-allowed; }
+  .goal-card__title { font-weight: 700; font-size: 13.5px; }
+  .goal-card__sub { font-size: 12px; color: var(--st-muted); line-height: 1.4; }
+
+  .seg-bar-wrap {
+    position: relative; height: 22px; border-radius: 9999px; background: var(--st-surface-2);
+    overflow: hidden; display: flex;
+  }
+  .seg { height: 100%; transition: width var(--st-t-med) var(--st-ease); }
+  .seg--weights { background: var(--st-accent); }
+  .seg--draft { background: var(--st-violet); }
+  .seg--kv { background: var(--st-info); }
+  .seg--over { background: var(--st-muted); opacity: 0.5; }
+  .ceil-tick { position: absolute; top: 0; bottom: 0; width: 2.5px; background: var(--st-warn); z-index: 3; }
+
+  .fit-banner {
+    border-radius: 14px; padding: 11px 14px; display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap; font-size: 13px;
+  }
+  .fit-banner.fits { background: var(--st-accent-tint); color: var(--st-accent-text); }
+  .fit-banner.tight { background: var(--st-warn-tint); color: var(--st-warn); }
+  .fit-banner.exceeds { background: var(--st-danger-tint); color: var(--st-danger); }
+
+  .expert-drawer {
+    display: none; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px;
+    padding-top: 10px; border-top: 1px solid var(--st-hairline);
+  }
+  .expert-drawer.open { display: grid; }
+  label.fld { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: var(--st-muted); }
+
+  /* Tables & Slots */
+  .st-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .st-table th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--st-muted); padding: 8px 10px; border-bottom: 1px solid var(--st-hairline); }
+  .st-table td { padding: 9px 10px; border-bottom: 1px solid var(--st-hairline); font-family: var(--st-mono); }
+
+  .slot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 8px; }
+  .slot-cell {
+    background: var(--st-surface-2); border-radius: 12px; padding: 8px 10px;
+    font-family: var(--st-mono); font-size: 11.5px; display: flex; flex-direction: column; gap: 2px;
+  }
+  .slot-cell.decode { background: var(--st-accent-tint); color: var(--st-accent-text); }
+  .slot-cell.prefill { background: var(--st-warn-tint); color: var(--st-warn); }
+
+  .batch-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+  .stream-card {
+    background: var(--st-surface); border: 1px solid var(--st-hairline); border-radius: 16px;
+    padding: 12px; display: flex; flex-direction: column; gap: 8px; min-height: 140px; max-height: 240px;
+  }
+  .stream-body { flex: 1; overflow-y: auto; font-size: 12.5px; white-space: pre-wrap; line-height: 1.45; }
+
+  .code-snippet {
+    position: relative; background: var(--st-code-bg); color: var(--st-code-ink); border-radius: 14px;
+    padding: 34px 14px 12px; font-family: var(--st-mono); font-size: 12px; overflow-x: auto; white-space: pre;
+  }
+
+  .scrim {
+    position: fixed; inset: 0; background: rgba(10, 14, 18, 0.45); backdrop-filter: blur(8px);
+    display: none; place-items: center; z-index: 60;
+  }
+  .scrim.open { display: grid; }
+  .dialog {
+    width: 430px; max-width: 92vw; background: var(--st-surface); border-radius: 24px; padding: 20px;
+    box-shadow: var(--st-sh-float); border: 1px solid var(--st-hairline);
+    display: flex; flex-direction: column; gap: 12px;
+  }
+
+  @media (max-width: 840px) {
+    .nav { width: 72px; padding: 10px 6px; }
+    .nav__scroll, .nav__section-lbl, .brand__text, .status-mini__txt { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="shell" id="shell">
+  <!-- Focus Reading Bar (Ctrl+Shift+F) -->
+  <div class="focusbar" id="focusBar">
+    <span class="dot" id="focusDot"></span>
+    <strong id="focusModelLbl">idle</strong>
+    <span class="muted" id="focusTpsLbl">0 tok/s</span>
+    <button class="btn btn--sm" id="btnExitFocus">Exit Focus (Esc)</button>
+  </div>
+
+  <!-- Frosted Left Navigation Rail -->
+  <aside class="nav">
+    <div class="brand">
+      <div class="brand__left">
+        <div class="brand__mark">R</div>
+        <span class="brand__text">Radan <span class="muted" style="font-weight:500">Studio</span></span>
+      </div>
+    </div>
+
+    <button class="btn btn--primary" id="btnNewChat" style="width:100%">+ New Chat</button>
+
+    <div class="nav__items">
+      <button class="nav__item active" data-screen="chat"><span>Chat</span></button>
+      <button class="nav__item" data-screen="models"><span>Models &amp; Setup</span><span class="pill" id="navModelBadge">idle</span></button>
+      <button class="nav__item" data-screen="serving"><span>Serving &amp; Apps</span></button>
+      <button class="nav__item" data-screen="monitor"><span>Monitor</span></button>
+      <button class="nav__item" data-screen="batch"><span>Batch Lab</span></button>
+    </div>
+
+    <div class="nav__section-lbl">Recent Chats</div>
+    <div class="nav__scroll" id="chatList"></div>
+
+    <div class="nav__foot">
+      <div class="status-mini" id="navStatusBox" title="Open Models &amp; Setup">
+        <div class="row" style="gap:7px;overflow:hidden">
+          <span class="dot" id="hdrDot"></span>
+          <span class="status-mini__txt" id="hdrModelTxt" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600">idle</span>
+        </div>
+        <span class="status-mini__txt muted" id="hdrVramTxt">--</span>
+      </div>
+      <div class="row" style="justify-content:space-between">
+        <button class="btn btn--sm" id="btnTheme" style="flex:1">Dark Mode</button>
+        <button class="btn btn--sm" id="btnApiKey">Key</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Main Column -->
+  <div class="main">
+    <header class="main__head">
+      <div class="main__title">
+        <span id="screenTitle">Chat</span>
+        <span class="pill pill--accent" id="headModePill">single</span>
+      </div>
+      <div class="row">
+        <button class="btn btn--sm" id="btnFocusToggle" title="Focus mode (Ctrl+Shift+F)">Focus</button>
+        <button class="btn btn--sm" id="btnExportChat">Export JSON</button>
+      </div>
+    </header>
+
+    <!-- SCREEN 1: CHAT -->
+    <section class="screen active" id="screen-chat">
+      <div class="chat-scroll" id="chatScroll">
+        <div class="chat-col" id="chatMessages"></div>
+      </div>
+
+      <button class="btn btn--sm jump-bottom" id="btnJumpBottom">Jump to bottom ↓</button>
+
+      <div class="composer-dock">
+        <div class="composer">
+          <div class="composer__pop" id="composerPop">
+            <div class="row">
+              <label class="fld" style="flex:1">System Prompt
+                <input type="text" id="sysPrompt" class="field-rect" placeholder="Optional system prompt..." />
+              </label>
+              <label class="fld" style="width:110px">Max Tokens
+                <input type="number" id="chatMaxTok" value="1024" min="1" max="32768" />
+              </label>
+              <label class="fld" style="width:150px">Stop Strings
+                <input type="text" id="chatStop" placeholder="e.g. END" />
+              </label>
+            </div>
+          </div>
+
+          <textarea id="chatInput" rows="1" placeholder="Ask anything… (Enter to send, Shift+Enter newline)"></textarea>
+          <div class="composer__bar">
+            <div class="row">
+              <select class="picker" id="effortPick" title="Reasoning effort">
+                <option value="">Thinking: Default</option>
+                <option value="off">Thinking: Off</option>
+                <option value="low">Thinking: Low</option>
+                <option value="high">Thinking: High</option>
+                <option value="x-high">Thinking: X-High</option>
+              </select>
+              <button class="btn btn--sm" id="btnComposerOpts">Prompt &amp; Limits</button>
+              <button class="btn btn--sm" id="btnGoModels"><span id="composerModelLbl">Pick a model</span></button>
+            </div>
+            <div class="row">
+              <button class="btn btn--primary" id="btnSend">Send</button>
+              <button class="btn btn--danger" id="btnStop" style="display:none">Stop</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCREEN 2: MODELS & INTELLIGENT SETUP -->
+    <section class="screen" id="screen-models">
+      <div class="scroll-page">
+        <div class="wrap">
+          <div class="hw-strip">
+            <div class="hw-tile"><div class="hw-tile__k">Accelerator</div><div class="hw-tile__v" id="hwGpu">-</div></div>
+            <div class="hw-tile"><div class="hw-tile__k">Dedicated VRAM</div><div class="hw-tile__v" id="hwVram">-</div></div>
+            <div class="hw-tile"><div class="hw-tile__k">System RAM</div><div class="hw-tile__v" id="hwRam">-</div></div>
+            <div class="hw-tile"><div class="hw-tile__k">Host / CPU</div><div class="hw-tile__v" id="hwCpu">-</div></div>
+          </div>
+
+          <div class="card">
+            <div class="card__head">
+              <h2>Local Models <span class="muted" style="font-weight:500;font-size:13px" id="modelsDirLbl"></span></h2>
+              <button class="btn btn--sm" id="btnRefreshModels">Refresh Scan</button>
+            </div>
+            <div class="model-grid" id="modelGrid"></div>
+          </div>
+
+          <div class="card">
+            <div class="card__head">
+              <h2>Intelligent Setup &amp; Hardware Fit</h2>
+              <div class="row">
+                <button class="btn btn--sm" id="btnToggleExpert">Expert Mode: Off</button>
+              </div>
+            </div>
+
+            <div class="goal-grid" id="goalGrid">
+              <button class="goal-card active" data-goal="speed">
+                <div class="goal-card__title">Max Speed (Single-User)</div>
+                <div class="goal-card__sub">CUDA-graphed MTP / Adaptive spec. Peak 157–256 tok/s latency.</div>
+              </button>
+              <button class="goal-card" data-goal="balanced">
+                <div class="goal-card__title">Balanced Sweet Spot (B=16)</div>
+                <div class="goal-card__sub">TriKV 16-stream tile fit. ~812 tok/s agg · ~51 tok/s per user.</div>
+              </button>
+              <button class="goal-card" data-goal="throughput">
+                <div class="goal-card__title">Max Throughput (B=64)</div>
+                <div class="goal-card__sub">TriKV BM=64 saturation. Up to 976 tok/s aggregate capacity.</div>
+              </button>
+              <button class="goal-card" data-goal="lossless">
+                <div class="goal-card__title">Lossless 256K (BoxedKV)</div>
+                <div class="goal-card__sub">Full CPU-backed exact 256K KV with DMA slot recall (~674 tok/s).</div>
+              </button>
+            </div>
+
+            <div class="row" style="justify-content:space-between">
+              <div class="row" id="ctxPills">
+                <span class="muted" style="font-size:12px;font-weight:600">Context:</span>
+                <button class="btn btn--sm" data-ctx="8192">8K</button>
+                <button class="btn btn--sm active-ctx" data-ctx="32768">32K</button>
+                <button class="btn btn--sm" data-ctx="65536">64K</button>
+                <button class="btn btn--sm" data-ctx="131072">128K</button>
+                <button class="btn btn--sm" data-ctx="262144">256K</button>
+              </div>
+              <div class="row">
+                <span class="muted" style="font-size:12px;font-weight:600">PC Headroom:</span>
+                <select class="picker" id="cfgHeadroom">
+                  <option value="shared">Shared PC (leave ~1.8 GiB)</option>
+                  <option value="dedicated">Dedicated AI Rig (max VRAM)</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- Live Stacked VRAM + RAM Fit Meter -->
+            <div style="display:flex;flex-direction:column;gap:8px">
+              <div class="row" style="justify-content:space-between;font-size:12.5px">
+                <strong>Projected VRAM: <span id="fitVramTxt">--</span></strong>
+                <div class="row" style="font-size:11.5px;color:var(--st-muted)">
+                  <span>■ Weights</span>
+                  <span style="color:var(--st-violet)">■ Draft</span>
+                  <span style="color:var(--st-info)">■ KV</span>
+                  <span>■ Overhead</span>
+                  <span style="color:var(--st-warn)">| Ceiling</span>
+                </div>
+              </div>
+              <div class="seg-bar-wrap">
+                <div class="seg seg--weights" id="segWeights" style="width:0%"></div>
+                <div class="seg seg--draft" id="segDraft" style="width:0%"></div>
+                <div class="seg seg--kv" id="segKv" style="width:0%"></div>
+                <div class="seg seg--over" id="segOver" style="width:0%"></div>
+                <div class="ceil-tick" id="fitCeilTick" style="left:94%"></div>
+              </div>
+              <div class="row" style="justify-content:space-between;font-size:12px;color:var(--st-muted)">
+                <span id="fitRamTxt">System RAM: --</span>
+                <span id="fitEstTxt">Est. Speed: --</span>
+              </div>
+            </div>
+
+            <div class="fit-banner fits" id="fitBanner">
+              <span id="fitSummary">Select a model to inspect hardware fit and recommended settings.</span>
+              <button class="btn btn--sm" id="btnApplyFix" style="display:none">Apply Recommended Fix</button>
+            </div>
+            <div id="fitReasons" style="font-size:12.5px;color:var(--st-muted)"></div>
+
+            <!-- Expert Drawer -->
+            <div class="expert-drawer" id="expertDrawer">
+              <label class="fld">Model ID or Path
+                <input type="text" id="cfgModel" placeholder="model id or path" />
+              </label>
+              <label class="fld">Engine Mode
+                <select id="cfgMode">
+                  <option value="single">single</option>
+                  <option value="tri">tri (TriKV)</option>
+                  <option value="boxed">boxed (BoxedKV)</option>
+                </select>
+              </label>
+              <label class="fld">Batch Size
+                <input type="number" id="cfgBatch" value="1" min="1" max="128" />
+              </label>
+              <label class="fld">KV Quant
+                <select id="cfgKv">
+                  <option value="auto">auto</option>
+                  <option value="bf16">bf16</option>
+                  <option value="int8">int8</option>
+                  <option value="int4">int4</option>
+                </select>
+              </label>
+              <label class="fld">Max Context
+                <input type="number" id="cfgCtx" value="32768" min="512" step="1024" />
+              </label>
+              <label class="fld">TriAttention Budget
+                <input type="number" id="cfgBudget" value="4096" min="256" step="256" />
+              </label>
+              <label class="fld">Draft Mode
+                <select id="cfgDraft">
+                  <option value="auto">auto</option>
+                  <option value="adaptive">adaptive</option>
+                  <option value="mtp">mtp</option>
+                  <option value="none">none</option>
+                </select>
+              </label>
+              <label class="fld">VRAM Ceiling (GiB)
+                <input type="number" id="cfgVram" value="30.0" step="0.5" min="4" />
+              </label>
+            </div>
+
+            <div id="loadErrorBox" class="fit-banner exceeds" style="display:none"></div>
+
+            <div class="row">
+              <button class="btn btn--primary" id="btnLoadModel">Start / Hot-Swap Model</button>
+              <button class="btn" id="btnQuickBench" disabled>Quick Benchmark</button>
+              <button class="btn" id="btnSavePreset">Save Profile</button>
+              <button class="btn btn--danger" id="btnUnloadModel">Unload</button>
+            </div>
+
+            <div id="benchResultBox" style="display:none;font-size:12.5px" class="pill pill--accent"></div>
+          </div>
+
+          <div class="card">
+            <div class="card__head"><h2>Saved Run Profiles</h2></div>
+            <div id="presetsList" class="row"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCREEN 3: SERVING & APPS -->
+    <section class="screen" id="screen-serving">
+      <div class="scroll-page">
+        <div class="wrap">
+          <div class="card">
+            <div class="card__head">
+              <h2>Connect an App (OpenAI &amp; Anthropic APIs)</h2>
+              <div class="row" id="lanUrlsRow"></div>
+            </div>
+            <div class="grid-2">
+              <div>
+                <strong style="font-size:13px">Claude Code (Anthropic Messages API)</strong>
+                <div class="code-snippet"><button class="copy-btn" onclick="copyText(this.nextElementSibling.textContent)">Copy</button><span id="snipClaude"></span></div>
+              </div>
+              <div>
+                <strong style="font-size:13px">Cursor / Cline / Python OpenAI SDK</strong>
+                <div class="code-snippet"><button class="copy-btn" onclick="copyText(this.nextElementSibling.textContent)">Copy</button><span id="snipOpenAI"></span></div>
+              </div>
+              <div>
+                <strong style="font-size:13px">Radan CLI (Remote Network Chat)</strong>
+                <div class="code-snippet"><button class="copy-btn" onclick="copyText(this.nextElementSibling.textContent)">Copy</button><span id="snipCli"></span></div>
+              </div>
+              <div>
+                <strong style="font-size:13px">curl (OpenAI &amp; Anthropic Test)</strong>
+                <div class="code-snippet"><button class="copy-btn" onclick="copyText(this.nextElementSibling.textContent)">Copy</button><span id="snipCurl"></span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card__head">
+              <h2>Live Request Inspector</h2>
+              <div class="row" id="reqFilters">
+                <button class="btn btn--sm" data-rf="all">All</button>
+                <button class="btn btn--sm" data-rf="active">Active</button>
+                <button class="btn btn--sm" data-rf="done">Completed</button>
+              </div>
+            </div>
+            <div style="overflow-x:auto">
+              <table class="st-table">
+                <thead><tr><th>Request</th><th>Endpoint</th><th>State</th><th>Slot</th><th>Tokens</th><th>TTFT</th><th>Speed</th><th>Duration</th><th></th></tr></thead>
+                <tbody id="reqTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCREEN 4: MONITOR -->
+    <section class="screen" id="screen-monitor">
+      <div class="scroll-page">
+        <div class="wrap">
+          <div class="hw-strip">
+            <div class="hw-tile"><div class="hw-tile__k">Live Aggregate</div><div class="hw-tile__v" id="monAgg">0 tok/s</div></div>
+            <div class="hw-tile"><div class="hw-tile__k">Live Per-Stream</div><div class="hw-tile__v" id="monStr">0 tok/s</div></div>
+            <div class="hw-tile"><div class="hw-tile__k">Peak Aggregate</div><div class="hw-tile__v" id="monPeak">0 tok/s</div></div>
+            <div class="hw-tile"><div class="hw-tile__k">Total Served</div><div class="hw-tile__v" id="monServed">0 / 0</div></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card__head"><h2>Live Hardware &amp; Throughput</h2></div>
+              <div class="row" style="justify-content:space-between;font-size:12.5px">
+                <span id="monVramTxt">VRAM: --</span>
+                <span id="monRamTxt">RAM: --</span>
+              </div>
+              <div class="seg-bar-wrap"><div class="seg seg--weights" id="monVramBar" style="width:0%"></div><div class="ceil-tick" id="monCeilTick" style="left:94%"></div></div>
+              <svg id="sparkSvg" viewBox="0 0 420 90" style="width:100%;height:90px;background:var(--st-surface-2);border-radius:14px"></svg>
+            </div>
+
+            <div class="card">
+              <div class="card__head"><h2>Active Batch Slots</h2><span class="pill" id="monSlotRatio">0 / 1</span></div>
+              <div class="slot-grid" id="slotGrid"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SCREEN 5: BATCH LAB -->
+    <section class="screen" id="screen-batch">
+      <div class="scroll-page">
+        <div class="wrap">
+          <div class="card">
+            <div class="card__head"><h2>Parallel Batch Lab</h2><span class="pill pill--accent">TriKV B=16 Sweet Spot · B=64 Peak Agg</span></div>
+            <div class="row">
+              <label class="fld" style="width:120px">Streams
+                <input type="number" id="labN" value="4" min="1" max="64" />
+              </label>
+              <label class="fld" style="width:130px">Max Tokens
+                <input type="number" id="labMaxTok" value="140" min="1" max="4096" />
+              </label>
+              <label class="fld" style="flex:1">Prompt Template ({i} = stream index)
+                <input type="text" id="labPrompt" class="field-rect" value="Stream #{i}: Summarize why CUDA graphs eliminate Python dispatch overhead in 2 bullets." />
+              </label>
+            </div>
+            <div class="row">
+              <button class="btn btn--primary" id="btnRunBatch">Launch Parallel Batch</button>
+              <button class="btn btn--danger" id="btnStopBatch" style="display:none">Abort</button>
+            </div>
+            <div class="hw-strip">
+              <div class="hw-tile"><div class="hw-tile__k">Aggregate tok/s</div><div class="hw-tile__v" id="labAgg">--</div></div>
+              <div class="hw-tile"><div class="hw-tile__k">Avg Per-Stream</div><div class="hw-tile__v" id="labStream">--</div></div>
+              <div class="hw-tile"><div class="hw-tile__k">Completed</div><div class="hw-tile__v" id="labDone">0 / 0</div></div>
+              <div class="hw-tile"><div class="hw-tile__k">Wall Time</div><div class="hw-tile__v" id="labWall">--</div></div>
+            </div>
+          </div>
+          <div class="batch-grid" id="batchResults"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- API Key Modal -->
+<div class="scrim" id="keyModal">
+  <div class="dialog">
+    <h3 style="margin:0">Server API Key</h3>
+    <p class="muted" style="margin:0;font-size:13px">Optional Bearer token stored in your browser when the server runs with <code>--api-key</code>.</p>
+    <input type="password" id="apiKeyInput" class="field-rect" placeholder="Leave blank if no API key" />
+    <div class="row" style="justify-content:flex-end">
+      <button class="btn" id="btnCloseModal">Cancel</button>
+      <button class="btn btn--primary" id="btnSaveKey">Save</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  const $ = (id) => document.getElementById(id);
+  const KEY_STORAGE = "radan_api_key";
+  const CHAT_STORAGE = "radan_chats_v1";
+  const THEME_STORAGE = "radan_theme";
+
+  let apiKey = localStorage.getItem(KEY_STORAGE) || "";
+  let theme = localStorage.getItem(THEME_STORAGE) || "light";
+  document.documentElement.setAttribute("data-theme", theme);
+
+  let chats = [];
+  try { chats = JSON.parse(localStorage.getItem(CHAT_STORAGE) || "[]"); } catch(_) { chats = []; }
+  if (!Array.isArray(chats) || chats.length === 0) chats = [{ id: "c-" + Date.now(), title: "New Chat", messages: [] }];
+  let activeChatId = chats[0].id;
+  let currentAbort = null;
+  let batchAborts = [];
+  let serverStatus = null;
+  let discoveredModels = [];
+  let selectedModelId = "";
+  let selectedGoal = "speed";
+  let selectedCtx = null;
+  let expertOpen = false;
+  let currentPlanRes = null;
+  let reqFilter = "all";
+  let autoFollow = true;
+
+  function applyTheme(t) {
+    theme = t;
+    document.documentElement.setAttribute("data-theme", t);
+    localStorage.setItem(THEME_STORAGE, t);
+    $("btnTheme").textContent = t === "dark" ? "Light Mode" : "Dark Mode";
+  }
+  applyTheme(theme);
+  $("btnTheme").onclick = () => applyTheme(theme === "dark" ? "light" : "dark");
+
+  function authHeaders(extra) {
+    const h = Object.assign({ "Content-Type": "application/json" }, extra || {});
+    if (apiKey) h["Authorization"] = "Bearer " + apiKey;
+    return h;
+  }
+  window.copyText = function(txt) {
+    if (navigator.clipboard) navigator.clipboard.writeText(txt).catch(() => {});
+  };
+  function escHtml(s) {
+    return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  // ---- Screen Navigation & Focus Mode ----
+  const SCREEN_TITLES = {
+    chat: "Chat",
+    models: "Models & Intelligent Setup",
+    serving: "Serving & Apps",
+    monitor: "Hardware Monitor",
+    batch: "Parallel Batch Lab"
+  };
+  function switchScreen(name) {
+    $("shell").classList.remove("focus-mode");
+    document.querySelectorAll(".nav__item").forEach(b => b.classList.toggle("active", b.dataset.screen === name));
+    document.querySelectorAll(".screen").forEach(s => s.classList.toggle("active", s.id === "screen-" + name));
+    $("screenTitle").textContent = SCREEN_TITLES[name] || name;
+    if (name === "models") { loadModels(false); loadPresets(); }
+    if (name === "serving") { refreshRequests(); }
+  }
+  document.querySelectorAll(".nav__item").forEach(b => b.onclick = () => switchScreen(b.dataset.screen));
+  $("navStatusBox").onclick = () => switchScreen("models");
+  $("btnGoModels").onclick = () => switchScreen("models");
+
+  $("btnFocusToggle").onclick = () => $("shell").classList.toggle("focus-mode");
+  $("btnExitFocus").onclick = () => $("shell").classList.remove("focus-mode");
+  window.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      $("shell").classList.toggle("focus-mode");
+    } else if (e.key === "Escape") {
+      if ($("keyModal").classList.contains("open")) $("keyModal").classList.remove("open");
+      else if ($("shell").classList.contains("focus-mode")) $("shell").classList.remove("focus-mode");
+    }
+  });
+
+  // ---- Modal ----
+  $("btnApiKey").onclick = () => { $("apiKeyInput").value = apiKey; $("keyModal").classList.add("open"); };
+  $("btnCloseModal").onclick = () => $("keyModal").classList.remove("open");
+  $("btnSaveKey").onclick = () => {
+    apiKey = $("apiKeyInput").value.trim();
+    localStorage.setItem(KEY_STORAGE, apiKey);
+    $("keyModal").classList.remove("open");
+    pollStatus();
+    loadModels(false);
+  };
+
+  // ---- Markdown & <think> Renderer ----
+  function renderMarkdown(raw) {
+    const text = String(raw || "");
+    let thinkHtml = "";
+    let body = text.replace(/<think>([\s\S]*?)<\/think>/g, (_, inner) => {
+      thinkHtml += `<details class="think-box"><summary>Reasoning</summary><div class="think-box__inner">${escHtml(inner.trim())}</div></details>`;
+      return "";
+    });
+    const openIdx = body.indexOf("<think>");
+    if (openIdx !== -1) {
+      const inner = body.slice(openIdx + 7);
+      body = body.slice(0, openIdx);
+      thinkHtml += `<details class="think-box" open><summary>Reasoning…</summary><div class="think-box__inner">${escHtml(inner.trim())}</div></details>`;
+    }
+    const parts = body.split(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g);
+    let out = "";
+    for (let i = 0; i < parts.length; i += 3) {
+      out += renderProse(parts[i] || "");
+      if (i + 2 < parts.length) {
+        out += `<pre><button class="copy-btn" onclick="copyText(this.nextElementSibling.innerText)">Copy</button><code>${escHtml(parts[i + 2] || "")}</code></pre>`;
+      }
+    }
+    return `<div class="md">${thinkHtml}${out}</div>`;
+  }
+  function renderProse(txt) {
+    if (!txt.trim()) return "";
+    const lines = txt.split("\n");
+    let html = "", inList = false;
+    for (const ln of lines) {
+      let s = escHtml(ln).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/\*([^*]+)\*/g, "<em>$1</em>");
+      if (/^\s*[-*]\s+/.test(ln)) {
+        if (!inList) { html += "<ul>"; inList = true; }
+        html += "<li>" + s.replace(/^\s*[-*]\s+/, "") + "</li>";
+      } else {
+        if (inList) { html += "</ul>"; inList = false; }
+        if (/^###\s+/.test(ln)) html += "<h4>" + s.replace(/^###\s+/, "") + "</h4>";
+        else if (/^##\s+/.test(ln)) html += "<h3>" + s.replace(/^##\s+/, "") + "</h3>";
+        else if (/^#\s+/.test(ln)) html += "<h2>" + s.replace(/^#\s+/, "") + "</h2>";
+        else if (s.trim() === "") html += "<br/>";
+        else html += "<p>" + s + "</p>";
+      }
+    }
+    if (inList) html += "</ul>";
+    return html;
+  }
+
+  // ---- Chat State & Follow-the-Reader ----
+  function saveChats() { try { localStorage.setItem(CHAT_STORAGE, JSON.stringify(chats.slice(0, 40))); } catch(_) {} }
+  function activeChat() { return chats.find(c => c.id === activeChatId) || chats[0]; }
+
+  $("chatScroll").addEventListener("scroll", () => {
+    const el = $("chatScroll");
+    const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 70;
+    autoFollow = nearBottom;
+    $("btnJumpBottom").classList.toggle("visible", !nearBottom);
+  });
+  $("btnJumpBottom").onclick = () => {
+    const el = $("chatScroll");
+    el.scrollTop = el.scrollHeight;
+    autoFollow = true;
+    $("btnJumpBottom").classList.remove("visible");
+  };
+
+  function renderChatList() {
+    const el = $("chatList");
+    el.innerHTML = "";
+    for (const c of chats) {
+      const row = document.createElement("div");
+      row.className = "chat-row" + (c.id === activeChatId ? " active" : "");
+      row.innerHTML = `<span class="chat-row__title">${escHtml(c.title || "New Chat")}</span><button class="chat-row__del">×</button>`;
+      row.querySelector(".chat-row__del").onclick = (ev) => {
+        ev.stopPropagation();
+        chats = chats.filter(x => x.id !== c.id);
+        if (chats.length === 0) chats = [{ id: "c-" + Date.now(), title: "New Chat", messages: [] }];
+        if (activeChatId === c.id) activeChatId = chats[0].id;
+        saveChats(); renderChatList(); renderMessages();
+      };
+      row.onclick = () => { activeChatId = c.id; renderChatList(); renderMessages(); };
+      el.appendChild(row);
+    }
+  }
+
+  function renderMessages() {
+    const c = activeChat();
+    const wrap = $("chatMessages");
+    wrap.innerHTML = "";
+    if (c.messages.length === 0) {
+      wrap.innerHTML = `<div style="margin-top:60px;text-align:center">
+        <h2 style="margin:0 0 8px">Radan Studio</h2>
+        <p class="muted" style="max-width:46ch;margin:0 auto">Hardware-aware local &amp; LAN inference. Choose a goal in <strong>Models &amp; Setup</strong> or type below once a model is running.</p>
+      </div>`;
+      return;
+    }
+    for (let idx = 0; idx < c.messages.length; idx++) {
+      const m = c.messages[idx];
+      const div = document.createElement("div");
+      div.className = "msg msg--" + m.role;
+      if (m.role === "user") {
+        div.innerHTML = `<div class="msg__label">You</div><div class="msg__bubble">${escHtml(m.content)}</div>`;
+      } else {
+        const dot = m.streaming ? `<span class="stream-dot"></span>` : "";
+        let metaHtml = "";
+        if (!m.streaming) {
+          const bits = [];
+          if (m.meta && m.meta.tokens_per_s) bits.push(`<span>${m.meta.tokens_per_s} tok/s</span>`);
+          if (m.meta && m.meta.ttft_s !== undefined) bits.push(`<span>TTFT ${m.meta.ttft_s}s</span>`);
+          if (m.meta && m.meta.completion_tokens) bits.push(`<span>${m.meta.completion_tokens} toks</span>`);
+          if (m.meta && m.meta.accept_rate != null) bits.push(`<span>MTP ${Math.round(m.meta.accept_rate * 100)}%</span>`);
+          metaHtml = `<div class="msg__foot">${bits.join(" · ")}<button class="btn btn--sm" data-copy-idx="${idx}">Copy</button></div>`;
+        }
+        div.innerHTML = `<div class="msg__label">${escHtml(m.model || "Radan")}</div><div class="msg__body">${renderMarkdown(m.content || "")}${dot}</div>${metaHtml}`;
+        const cbtn = div.querySelector(`[data-copy-idx="${idx}"]`);
+        if (cbtn) cbtn.onclick = () => copyText(m.content || "");
+      }
+      wrap.appendChild(div);
+    }
+    if (autoFollow) $("chatScroll").scrollTop = $("chatScroll").scrollHeight;
+  }
+
+  $("btnNewChat").onclick = () => {
+    const nc = { id: "c-" + Date.now(), title: "New Chat", messages: [] };
+    chats.unshift(nc);
+    activeChatId = nc.id;
+    saveChats(); renderChatList(); renderMessages(); switchScreen("chat");
+  };
+  $("btnExportChat").onclick = () => {
+    const blob = new Blob([JSON.stringify(activeChat(), null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "radan-chat.json";
+    a.click();
+  };
+  $("btnComposerOpts").onclick = () => $("composerPop").classList.toggle("open");
+
+  async function sendChat() {
+    const promptText = $("chatInput").value.trim();
+    if (!promptText || currentAbort) return;
+    const chat = activeChat();
+    if (chat.messages.length === 0) chat.title = promptText.slice(0, 38);
+    chat.messages.push({ role: "user", content: promptText });
+    const asst = { role: "assistant", content: "", streaming: true, model: (serverStatus && serverStatus.model_id) || "radan", meta: null };
+    chat.messages.push(asst);
+    $("chatInput").value = "";
+    autoFollow = true;
+    saveChats(); renderChatList(); renderMessages();
+
+    const apiMsgs = [];
+    const sys = $("sysPrompt").value.trim();
+    if (sys) apiMsgs.push({ role: "system", content: sys });
+    for (const m of chat.messages.slice(0, -1)) apiMsgs.push({ role: m.role, content: m.content });
+
+    const stops = $("chatStop").value.split(",").map(s => s.trim()).filter(Boolean);
+    const body = {
+      model: (serverStatus && serverStatus.model_id) || "radan",
+      messages: apiMsgs,
+      max_tokens: parseInt($("chatMaxTok").value || "1024", 10),
+      stream: true
+    };
+    if (stops.length) body.stop = stops;
+    if ($("effortPick").value) body.reasoning_effort = $("effortPick").value;
+
+    currentAbort = new AbortController();
+    $("btnSend").style.display = "none";
+    $("btnStop").style.display = "inline-flex";
+
+    try {
+      await streamSSE("/v1/chat/completions", body, currentAbort.signal, (ev) => {
+        if (ev.error) { asst.content += `\n[Error: ${ev.error.message || ev.error}]`; return; }
+        const ch = ev.choices && ev.choices[0];
+        if (ch && ch.delta && ch.delta.content) {
+          asst.content += ch.delta.content;
+          const last = $("chatMessages").lastElementChild;
+          if (last) {
+            const b = last.querySelector(".msg__body");
+            if (b) b.innerHTML = renderMarkdown(asst.content) + `<span class="stream-dot"></span>`;
+            if (autoFollow) $("chatScroll").scrollTop = $("chatScroll").scrollHeight;
+          }
+        }
+        if (ev.x_radan || ev.usage) {
+          asst.meta = Object.assign({}, ev.x_radan || {}, { completion_tokens: ev.usage ? ev.usage.completion_tokens : undefined });
+        }
+      });
+    } catch (err) {
+      if (err.name !== "AbortError") asst.content += `\n[Error: ${err.message}]`;
+    } finally {
+      asst.streaming = false;
+      currentAbort = null;
+      $("btnSend").style.display = "inline-flex";
+      $("btnStop").style.display = "none";
+      saveChats(); renderMessages();
+    }
+  }
+  $("btnSend").onclick = sendChat;
+  $("btnStop").onclick = () => { if (currentAbort) currentAbort.abort(); };
+  $("chatInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
+  });
+
+  async function streamSSE(url, payload, signal, onEvent) {
+    const resp = await fetch(url, { method: "POST", headers: authHeaders(), body: JSON.stringify(payload), signal });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder("utf-8");
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop() || "";
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        try { onEvent(JSON.parse(data)); } catch(_) {}
+      }
+    }
+  }
+
+  // ---- Intelligent Setup & Fit Planner ----
+  async function loadModels(refresh) {
+    try {
+      const r = await fetch("/api/models" + (refresh ? "?refresh=1" : ""), { headers: authHeaders() });
+      if (!r.ok) return;
+      const data = await r.json();
+      $("modelsDirLbl").textContent = data.models_dir ? `· ${data.models_dir}` : "";
+      discoveredModels = data.models || [];
+      if (!selectedModelId && discoveredModels.length) {
+        selectedModelId = (serverStatus && serverStatus.model_id) || discoveredModels[0].id;
+      }
+      renderModelCards();
+      if (selectedModelId) await requestPlan(false);
+    } catch(_) {}
+  }
+
+  function renderModelCards() {
+    const grid = $("modelGrid");
+    grid.innerHTML = "";
+    for (const m of discoveredModels) {
+      const card = document.createElement("div");
+      card.className = "model-card" + (selectedModelId === m.id ? " selected" : "");
+      card.innerHTML = `
+        <div class="model-card__name">${escHtml(m.id)}</div>
+        <div class="row">
+          <span class="pill">${escHtml(m.family)}</span>
+          <span class="pill">${escHtml(m.format)}</span>
+          <span class="pill">${m.size_gb} GiB</span>
+          ${m.has_mtp ? '<span class="pill pill--warn">MTP</span>' : ''}
+          ${m.supports_batched ? '<span class="pill pill--accent">Batched</span>' : ''}
+        </div>
+      `;
+      card.onclick = () => {
+        selectedModelId = m.id;
+        $("cfgModel").value = m.id;
+        renderModelCards();
+        updateGoalAvailability(m);
+        requestPlan(false);
+      };
+      grid.appendChild(card);
+    }
+    const sel = discoveredModels.find(x => x.id === selectedModelId);
+    if (sel) updateGoalAvailability(sel);
+  }
+
+  function updateGoalAvailability(m) {
+    document.querySelectorAll(".goal-card").forEach(btn => {
+      const g = btn.dataset.goal;
+      const disable = !m.supports_batched && (g === "balanced" || g === "throughput" || g === "lossless");
+      btn.disabled = disable;
+      if (disable && selectedGoal === g) selectedGoal = "speed";
+      btn.classList.toggle("active", btn.dataset.goal === selectedGoal);
+    });
+  }
+
+  document.querySelectorAll(".goal-card").forEach(btn => {
+    btn.onclick = () => {
+      if (btn.disabled) return;
+      selectedGoal = btn.dataset.goal;
+      selectedCtx = null;
+      document.querySelectorAll(".goal-card").forEach(b => b.classList.toggle("active", b === btn));
+      requestPlan(false);
+    };
+  });
+
+  document.querySelectorAll("#ctxPills button[data-ctx]").forEach(btn => {
+    btn.onclick = () => {
+      selectedCtx = parseInt(btn.dataset.ctx, 10);
+      $("cfgCtx").value = String(selectedCtx);
+      document.querySelectorAll("#ctxPills button[data-ctx]").forEach(b => b.classList.toggle("btn--primary", b === btn));
+      requestPlan(false);
+    };
+  });
+  $("cfgHeadroom").onchange = () => requestPlan(false);
+
+  $("btnToggleExpert").onclick = () => {
+    expertOpen = !expertOpen;
+    $("expertDrawer").classList.toggle("open", expertOpen);
+    $("btnToggleExpert").textContent = "Expert Mode: " + (expertOpen ? "On" : "Off");
+  };
+
+  ["cfgMode", "cfgBatch", "cfgKv", "cfgCtx", "cfgBudget", "cfgDraft", "cfgVram"].forEach(id => {
+    $(id).addEventListener("change", () => requestPlan(true));
+  });
+
+  async function requestPlan(useManualOverrides) {
+    const model = ($("cfgModel").value.trim() || selectedModelId || "").trim();
+    if (!model) return;
+    const payload = {
+      model,
+      goal: selectedGoal,
+      context: selectedCtx,
+      headroom: $("cfgHeadroom").value
+    };
+    if (useManualOverrides) {
+      payload.config = {
+        mode: $("cfgMode").value,
+        batch_size: parseInt($("cfgBatch").value || "1", 10),
+        kv_mode: $("cfgKv").value,
+        max_context: parseInt($("cfgCtx").value || "32768", 10),
+        tri_budget: parseInt($("cfgBudget").value || "4096", 10),
+        draft: $("cfgDraft").value,
+        vram_ceiling_gb: parseFloat($("cfgVram").value || "30.0")
+      };
+    }
+    try {
+      const r = await fetch("/api/plan", { method: "POST", headers: authHeaders(), body: JSON.stringify(payload) });
+      if (!r.ok) return;
+      const res = await r.json();
+      currentPlanRes = res;
+      const cfg = res.config;
+      if (!useManualOverrides) {
+        $("cfgModel").value = model;
+        $("cfgMode").value = cfg.mode;
+        $("cfgBatch").value = String(cfg.batch_size);
+        $("cfgKv").value = cfg.kv_mode;
+        $("cfgCtx").value = String(cfg.max_context);
+        $("cfgBudget").value = String(cfg.tri_budget);
+        $("cfgDraft").value = cfg.draft;
+        $("cfgVram").value = String(cfg.vram_ceiling_gb);
+        document.querySelectorAll("#ctxPills button[data-ctx]").forEach(b => b.classList.toggle("btn--primary", parseInt(b.dataset.ctx, 10) === cfg.max_context));
+      }
+
+      const mem = res.plan.memory;
+      const fit = res.plan.fit;
+      const est = res.plan.estimate;
+      const denom = Math.max(mem.vram_total_gb || 32, mem.total_vram_gb, 8);
+      $("segWeights").style.width = ((mem.weights_vram_gb / denom) * 100).toFixed(1) + "%";
+      $("segDraft").style.width = ((mem.drafter_vram_gb / denom) * 100).toFixed(1) + "%";
+      $("segKv").style.width = ((mem.kv_vram_gb / denom) * 100).toFixed(1) + "%";
+      $("segOver").style.width = ((mem.overhead_vram_gb / denom) * 100).toFixed(1) + "%";
+      $("fitCeilTick").style.left = Math.min(99, (mem.vram_ceiling_gb / denom) * 100).toFixed(1) + "%";
+
+      $("fitVramTxt").textContent = `${mem.total_vram_gb} / ${mem.vram_total_gb || 32} GiB (ceiling ${mem.vram_ceiling_gb} GiB)`;
+      $("fitRamTxt").textContent = `System RAM: ~${mem.total_ram_gb} / ${mem.ram_total_gb || "-"} GiB`;
+      $("fitEstTxt").textContent = `Est. Speed: ${est.aggregate_tps} tok/s agg (${est.per_stream_tps} / stream)`;
+
+      $("fitBanner").className = "fit-banner " + fit.level;
+      $("fitSummary").textContent = fit.summary;
+      const fixBtn = $("btnApplyFix");
+      if (fit.recommended_fix) {
+        fixBtn.style.display = "inline-flex";
+        fixBtn.onclick = () => {
+          const fx = fit.recommended_fix;
+          if (fx.mode) $("cfgMode").value = fx.mode;
+          if (fx.batch_size) $("cfgBatch").value = String(fx.batch_size);
+          if (fx.kv_mode) $("cfgKv").value = fx.kv_mode;
+          if (fx.max_context) { $("cfgCtx").value = String(fx.max_context); selectedCtx = fx.max_context; }
+          if (fx.draft) $("cfgDraft").value = fx.draft;
+          requestPlan(true);
+        };
+      } else {
+        fixBtn.style.display = "none";
+      }
+
+      const notes = [...(res.recommended.reasons || []), ...(fit.warnings || [])];
+      $("fitReasons").innerHTML = notes.map(n => `<div>• ${escHtml(n)}</div>`).join("");
+    } catch(_) {}
+  }
+
+  $("btnRefreshModels").onclick = () => loadModels(true);
+
+  $("btnLoadModel").onclick = async () => {
+    const model = ($("cfgModel").value.trim() || selectedModelId || "").trim();
+    if (!model) return;
+    $("loadErrorBox").style.display = "none";
+    const payload = {
+      model,
+      mode: $("cfgMode").value,
+      batch_size: parseInt($("cfgBatch").value || "1", 10),
+      kv_mode: $("cfgKv").value,
+      max_context: parseInt($("cfgCtx").value || "32768", 10),
+      tri_budget: parseInt($("cfgBudget").value || "4096", 10),
+      draft: $("cfgDraft").value,
+      vram_ceiling_gb: parseFloat($("cfgVram").value || "30.0"),
+      sync: false
+    };
+    await fetch("/api/models/load", { method: "POST", headers: authHeaders(), body: JSON.stringify(payload) });
+    pollStatus();
+  };
+
+  $("btnUnloadModel").onclick = async () => {
+    await fetch("/api/models/unload", { method: "POST", headers: authHeaders() });
+    pollStatus();
+  };
+
+  $("btnQuickBench").onclick = async () => {
+    $("btnQuickBench").disabled = true;
+    $("benchResultBox").style.display = "inline-flex";
+    $("benchResultBox").textContent = "Running quick benchmark…";
+    try {
+      const r = await fetch("/api/benchmark", { method: "POST", headers: authHeaders(), body: JSON.stringify({ max_tokens: 24 }) });
+      const b = await r.json();
+      if (!r.ok) throw new Error(b.error ? b.error.message : "Benchmark failed");
+      $("benchResultBox").textContent = `Measured: ${b.measured_agg_tps} tok/s agg · ${b.measured_stream_tps} tok/s stream · TTFT ${b.ttft_s}s`;
+    } catch (err) {
+      $("benchResultBox").textContent = err.message;
+    } finally {
+      pollStatus();
+    }
+  };
+
+  // ---- Saved Run Profiles ----
+  async function loadPresets() {
+    try {
+      const r = await fetch("/api/presets", { headers: authHeaders() });
+      if (!r.ok) return;
+      const data = await r.json();
+      const wrap = $("presetsList");
+      const list = data.profiles || [];
+      if (!list.length) { wrap.innerHTML = `<span class="muted" style="font-size:13px">No saved profiles yet. Click Save Profile above to store a setup.</span>`; return; }
+      wrap.innerHTML = "";
+      for (const p of list) {
+        const chip = document.createElement("div");
+        chip.className = "row";
+        chip.style.cssText = "background:var(--st-surface-2);padding:6px 12px;border-radius:9999px";
+        chip.innerHTML = `<strong style="font-size:12.5px">${escHtml(p.name)}</strong><span class="pill">${escHtml(p.config.mode)} B=${p.config.batch_size}</span><button class="btn btn--sm">Apply</button><button class="btn btn--sm btn--danger">×</button>`;
+        const [btnApp, btnDel] = chip.querySelectorAll("button");
+        btnApp.onclick = () => {
+          selectedModelId = p.model_id;
+          $("cfgModel").value = p.model_id;
+          $("cfgMode").value = p.config.mode || "single";
+          $("cfgBatch").value = String(p.config.batch_size || 1);
+          $("cfgKv").value = p.config.kv_mode || "auto";
+          $("cfgCtx").value = String(p.config.max_context || 32768);
+          $("cfgBudget").value = String(p.config.tri_budget || 4096);
+          $("cfgDraft").value = p.config.draft || "auto";
+          $("cfgVram").value = String(p.config.vram_ceiling_gb || 30.0);
+          requestPlan(true);
+        };
+        btnDel.onclick = async () => {
+          await fetch("/api/presets/" + encodeURIComponent(p.id), { method: "DELETE", headers: authHeaders() });
+          loadPresets();
+        };
+        wrap.appendChild(chip);
+      }
+    } catch(_) {}
+  }
+
+  $("btnSavePreset").onclick = async () => {
+    const model = ($("cfgModel").value.trim() || selectedModelId || "").trim();
+    if (!model) return;
+    const defaultName = `${model.split("/").pop()} (${selectedGoal})`;
+    const name = window.prompt("Profile name:", defaultName);
+    if (!name) return;
+    await fetch("/api/presets", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({
+        name,
+        model_id: model,
+        goal: selectedGoal,
+        config: {
+          mode: $("cfgMode").value,
+          batch_size: parseInt($("cfgBatch").value || "1", 10),
+          kv_mode: $("cfgKv").value,
+          max_context: parseInt($("cfgCtx").value || "32768", 10),
+          tri_budget: parseInt($("cfgBudget").value || "4096", 10),
+          draft: $("cfgDraft").value,
+          vram_ceiling_gb: parseFloat($("cfgVram").value || "30.0")
+        }
+      })
+    });
+    loadPresets();
+  };
+
+  // ---- Requests Inspector ----
+  document.querySelectorAll("#reqFilters button").forEach(b => {
+    b.onclick = () => { reqFilter = b.dataset.rf; refreshRequests(); };
+  });
+
+  async function refreshRequests() {
+    try {
+      const r = await fetch("/api/requests", { headers: authHeaders() });
+      if (!r.ok) return;
+      const data = await r.json();
+      const tb = $("reqTableBody");
+      tb.innerHTML = "";
+      for (const req of (data.requests || [])) {
+        if (reqFilter === "active" && !["queued", "prefill", "generating"].includes(req.state)) continue;
+        if (reqFilter === "done" && req.state !== "done") continue;
+        const tr = document.createElement("tr");
+        const canCancel = ["queued", "prefill", "generating"].includes(req.state);
+        tr.innerHTML = `<td>${escHtml(req.id)}</td><td>${escHtml(req.endpoint)}</td><td>${escHtml(req.state)}</td><td>${req.slot ?? "-"}</td><td>${req.prompt_tokens}/${req.completion_tokens}</td><td>${req.ttft_s}s</td><td>${req.tokens_per_s} t/s</td><td>${req.duration_s}s</td><td>${canCancel ? '<button class="btn btn--sm btn--danger">Cancel</button>' : ''}</td>`;
+        const cb = tr.querySelector("button");
+        if (cb) cb.onclick = () => fetch("/api/cancel/" + encodeURIComponent(req.id), { method: "POST", headers: authHeaders() }).then(refreshRequests);
+        tb.appendChild(tr);
+      }
+    } catch(_) {}
+  }
+
+  // ---- Batch Lab ----
+  $("btnRunBatch").onclick = async () => {
+    const N = Math.max(1, Math.min(64, parseInt($("labN").value || "4", 10)));
+    const maxTok = parseInt($("labMaxTok").value || "140", 10);
+    const tmpl = $("labPrompt").value;
+    const grid = $("batchResults");
+    grid.innerHTML = "";
+    batchAborts = [];
+    $("btnRunBatch").style.display = "none";
+    $("btnStopBatch").style.display = "inline-flex";
+    $("labDone").textContent = `0 / ${N}`;
+    $("labWall").textContent = "running…";
+
+    const t0 = performance.now();
+    let doneCount = 0;
+    const toks = new Array(N).fill(0), tps = new Array(N).fill(0);
+    const tasks = [];
+
+    for (let i = 0; i < N; i++) {
+      const card = document.createElement("div");
+      card.className = "stream-card";
+      card.innerHTML = `<div class="row" style="justify-content:space-between"><strong>Stream #${i + 1}</strong><span class="pill" id="lb-${i}">queued</span></div><div class="stream-body" id="lbd-${i}"></div>`;
+      grid.appendChild(card);
+      const ctrl = new AbortController();
+      batchAborts.push(ctrl);
+      const bodyEl = $("lbd-" + i), badgeEl = $("lb-" + i);
+      tasks.push((async () => {
+        try {
+          await streamSSE("/v1/chat/completions", {
+            model: (serverStatus && serverStatus.model_id) || "radan",
+            messages: [{ role: "user", content: tmpl.replace(/\{i\}/g, String(i + 1)) }],
+            max_tokens: maxTok,
+            stream: true
+          }, ctrl.signal, (ev) => {
+            const ch = ev.choices && ev.choices[0];
+            if (ch && ch.delta && ch.delta.content) { bodyEl.textContent += ch.delta.content; bodyEl.scrollTop = bodyEl.scrollHeight; }
+            if (ev.x_radan) { tps[i] = ev.x_radan.tokens_per_s || 0; badgeEl.textContent = `${tps[i]} t/s · slot ${ev.x_radan.slot ?? 0}`; badgeEl.className = "pill pill--accent"; }
+            if (ev.usage) toks[i] = ev.usage.completion_tokens || toks[i];
+          });
+        } catch (e) { badgeEl.textContent = e.name === "AbortError" ? "aborted" : "error"; }
+        finally { doneCount++; $("labDone").textContent = `${doneCount} / ${N}`; }
+      })());
+    }
+    await Promise.all(tasks);
+    const wall = Math.max(0.001, (performance.now() - t0) / 1000);
+    $("labWall").textContent = wall.toFixed(2) + "s";
+    $("labAgg").textContent = (toks.reduce((a, b) => a + b, 0) / wall).toFixed(1) + " tok/s";
+    $("labStream").textContent = (tps.reduce((a, b) => a + b, 0) / Math.max(1, N)).toFixed(1) + " tok/s";
+    $("btnRunBatch").style.display = "inline-flex";
+    $("btnStopBatch").style.display = "none";
+  };
+  $("btnStopBatch").onclick = () => { batchAborts.forEach(c => c.abort()); batchAborts = []; };
+
+  // ---- Status & Telemetry Poll ----
+  function renderSparkline(history) {
+    const svg = $("sparkSvg");
+    if (!history || history.length < 2) { svg.innerHTML = ""; return; }
+    const w = 420, h = 90, pad = 8;
+    const vals = history.map(x => x.agg_tps || 0), maxV = Math.max(10, ...vals);
+    const pts = vals.map((v, i) => `${(pad + (i / Math.max(1, vals.length - 1)) * (w - 2 * pad)).toFixed(1)},${(h - pad - (v / maxV) * (h - 2 * pad)).toFixed(1)}`).join(" ");
+    svg.innerHTML = `<polyline fill="none" stroke="var(--st-accent)" stroke-width="2.2" stroke-linecap="round" points="${pts}" />`;
+  }
+
+  async function pollStatus() {
+    try {
+      const r = await fetch("/api/status", { headers: authHeaders() });
+      if (!r.ok) return;
+      const st = await r.json();
+      serverStatus = st;
+
+      $("hdrDot").className = "dot " + st.state;
+      $("focusDot").className = "dot " + st.state;
+      const shortModel = st.model_id ? st.model_id.split("/").pop() : st.state;
+      $("hdrModelTxt").textContent = shortModel;
+      $("focusModelLbl").textContent = st.model_id ? `${shortModel} · ${st.mode}` : st.state;
+      $("focusTpsLbl").textContent = `${st.live_agg_tps} tok/s`;
+      $("navModelBadge").textContent = st.state;
+      $("headModePill").textContent = st.state === "ready" ? `${st.mode} · B=${st.batch_size} · ${st.kv_mode}` : st.state;
+      $("composerModelLbl").textContent = st.model_id ? `${shortModel} (${st.mode})` : "Pick a model";
+      $("btnQuickBench").disabled = st.state !== "ready";
+
+      const v = st.vram || { used_gb: 0, total_gb: 0, ceiling_gb: 30 };
+      const hw = st.hardware || {};
+      $("hdrVramTxt").textContent = `${v.used_gb}/${v.total_gb}G`;
+      $("hwGpu").textContent = st.gpu_name || "-";
+      $("hwVram").textContent = `${v.used_gb} / ${v.total_gb} GiB`;
+      $("hwRam").textContent = hw.ram_total_gb ? `${hw.ram_available_gb} avail / ${hw.ram_total_gb} GiB` : "-";
+      $("hwCpu").textContent = hw.cpu_cores ? `${hw.cpu_cores} cores (${hw.platform || ""})` : "-";
+
+      if (st.error) { $("loadErrorBox").textContent = st.error; $("loadErrorBox").style.display = "flex"; }
+      else { $("loadErrorBox").style.display = "none"; }
+
+      $("monAgg").textContent = `${st.live_agg_tps} tok/s`;
+      $("monStr").textContent = `${st.live_stream_tps} tok/s`;
+      $("monPeak").textContent = `${st.peak_agg_tps} tok/s`;
+      $("monServed").textContent = `${st.total_requests} reqs / ${st.total_tokens} toks`;
+      $("monVramTxt").textContent = `VRAM: ${v.used_gb} / ${v.total_gb} GiB (ceil ${v.ceiling_gb}G)`;
+      $("monRamTxt").textContent = hw.ram_total_gb ? `RAM: ${(hw.ram_total_gb - hw.ram_available_gb).toFixed(1)} / ${hw.ram_total_gb} GiB` : "";
+      $("monVramBar").style.width = (v.total_gb > 0 ? Math.min(100, (v.used_gb / v.total_gb) * 100) : 0).toFixed(1) + "%";
+      $("monCeilTick").style.left = (v.total_gb > 0 ? Math.min(99, (v.ceiling_gb / v.total_gb) * 100) : 94).toFixed(1) + "%";
+      $("monSlotRatio").textContent = `${st.active_slots} / ${st.batch_size}`;
+
+      const sg = $("slotGrid");
+      sg.innerHTML = "";
+      for (const s of (st.slots || [])) {
+        const c = document.createElement("div");
+        c.className = "slot-cell " + s.state;
+        c.innerHTML = `<strong>#${s.slot} · ${s.state}</strong><span>pos ${s.pos}</span><span>gen ${s.generated}</span>`;
+        sg.appendChild(c);
+      }
+      renderSparkline(st.history || []);
+
+      const base = (st.urls && st.urls[1]) || (st.urls && st.urls[0]) || window.location.origin;
+      const mdl = st.model_id || "unsloth/Qwen4-35B-A3B-UD-Q4_K_M";
+      $("lanUrlsRow").innerHTML = (st.urls || [window.location.origin]).map(u => `<a class="pill pill--info" href="${escHtml(u)}" target="_blank">${escHtml(u)}</a>`).join("");
+      $("snipClaude").textContent = `set ANTHROPIC_BASE_URL=${base}\nset ANTHROPIC_AUTH_TOKEN=${apiKey || "radan"}\nclaude --model ${mdl}`;
+      $("snipOpenAI").textContent = `from openai import OpenAI\nclient = OpenAI(base_url="${base}/v1", api_key="${apiKey || "radan"}")\nprint(client.chat.completions.create(model="${mdl}", messages=[{"role":"user","content":"Hi"}]).choices[0].message.content)`;
+      $("snipCli").textContent = `radan chat --url ${base}\nradan status --url ${base}`;
+      $("snipCurl").textContent = `curl ${base}/v1/messages -H "Content-Type: application/json" -d '{"model":"${mdl}","max_tokens":128,"messages":[{"role":"user","content":"Hello"}]}'`;
+    } catch(_) {}
+  }
+
+  renderChatList();
+  renderMessages();
+  pollStatus();
+  loadModels(false);
+  loadPresets();
+  setInterval(pollStatus, 1500);
+})();
+</script>
+</body>
+</html>

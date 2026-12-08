@@ -1,0 +1,68 @@
+{
+  "model": "G:\\models\\RadixArk\\Qwen4-35B-A3B-NVFP4",
+  "kv_mode": "bf16",
+  "dense_quant": "fp8_row",
+  "vram_stats": {
+    "free_gb": 7.9755859375,
+    "total_gb": 31.81585693359375,
+    "used_gb": 23.84027099609375,
+    "torch_alloc_gb": 20.513088703155518,
+    "torch_reserved_gb": 20.9609375
+  },
+  "sample": "Gated DeltaNet is a linear attention mechanism that uses gating and delta rules to efficiently manage memory updates, making it suitable for handling long sequences without the quadratic complexity",
+  "exactness": {
+    "batch_invariant_k2_mismatches": 0,
+    "plain": {
+      "violations": 0,
+      "near_ties": 2,
+      "graph_mismatches": 0,
+      "tokens_per_s": 122.47
+    },
+    "spec_k2_graph_mismatches": 0,
+    "k=2": {
+      "violations": 0,
+      "near_ties": 3,
+      "match_plain": "16/32",
+      "accept_rate": 0.4688,
+      "tokens_per_s": 63.22
+    },
+    "k=3": {
+      "violations": 0,
+      "near_ties": 1,
+      "match_plain": "11/32",
+      "accept_rate": 0.2917,
+      "tokens_per_s": 12.88
+    },
+    "k=4": {
+      "violations": 0,
+      "near_ties": 2,
+      "match_plain": "16/32",
+      "accept_rate": 0.3148,
+      "tokens_per_s": 15.52
+    },
+    "adaptive": {
+      "violations": 0,
+      "near_ties": 1,
+      "match_plain": "11/32",
+      "accept_rate": 0.2895,
+      "tokens_per_s": 42.36
+    }
+  },
+  "contexts": {
+    "2048": {
+      "plain_tps": 113.15,
+      "plain_prefill_s": 1.949,
+      "prefill_tps": 1050.7,
+      "adaptive_mtp_tps": 165.34,
+      "adaptive_accept_rate": 0.7167,
+      "adaptive_prefill_s": 1.949,
+      "violations": 0,
+      "near_ties": 0,
+      "match_plain": "64/64"
+    }
+  },
+  "prose_2048": {
+    "adaptive_mtp_tps": 255.82,
+    "adaptive_accept_rate": 0.9216
+  }
+}

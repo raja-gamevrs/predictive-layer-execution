@@ -1,0 +1,86 @@
+{
+  "model": "G:\\models\\RadixArk\\Qwen4-35B-A3B-NVFP4",
+  "kv_mode": "int8",
+  "vram_stats": {
+    "free_gb": 3.23248291015625,
+    "total_gb": 31.81585693359375,
+    "used_gb": 28.5833740234375,
+    "torch_alloc_gb": 24.205692768096924,
+    "torch_reserved_gb": 24.712890625
+  },
+  "sample": "1. What is the core mechanism of Gated DeltaNet?\n2. How does it integrate with sparse attention?\n3. What is the benefit of",
+  "exactness": {
+    "batch_invariant_k2_mismatches": 0,
+    "plain": {
+      "violations": 0,
+      "near_ties": 1,
+      "graph_mismatches": 0,
+      "tokens_per_s": 115.6
+    },
+    "spec_k2_graph_mismatches": 0,
+    "k=2": {
+      "violations": 0,
+      "near_ties": 3,
+      "match_plain": "7/32",
+      "accept_rate": 0.76,
+      "tokens_per_s": 44.45
+    },
+    "k=3": {
+      "violations": 0,
+      "near_ties": 0,
+      "match_plain": "8/32",
+      "accept_rate": 0.439,
+      "tokens_per_s": 67.95
+    },
+    "k=4": {
+      "violations": 0,
+      "near_ties": 3,
+      "match_plain": "7/32",
+      "accept_rate": 0.3878,
+      "tokens_per_s": 69.76
+    },
+    "adaptive": {
+      "violations": 0,
+      "near_ties": 0,
+      "match_plain": "8/32",
+      "accept_rate": 0.439,
+      "tokens_per_s": 154.66
+    }
+  },
+  "contexts": {
+    "2048": {
+      "plain_tps": 109.83,
+      "plain_prefill_s": 0.822,
+      "adaptive_mtp_tps": 174.17,
+      "adaptive_accept_rate": 0.7167,
+      "adaptive_prefill_s": 0.822,
+      "violations": 0,
+      "near_ties": 0,
+      "match_plain": "64/64"
+    },
+    "32768": {
+      "plain_tps": 103.78,
+      "plain_prefill_s": 13.241,
+      "adaptive_mtp_tps": 145.93,
+      "adaptive_accept_rate": 0.6119,
+      "adaptive_prefill_s": 13.241,
+      "violations": 0,
+      "near_ties": 0,
+      "match_plain": "64/64"
+    },
+    "131072": {
+      "plain_tps": 103.51,
+      "plain_prefill_s": 70.657,
+      "adaptive_mtp_tps": 139.95,
+      "adaptive_accept_rate": 0.5714,
+      "adaptive_prefill_s": 70.657,
+      "violations": 0,
+      "near_ties": 0,
+      "match_plain": "64/64"
+    }
+  },
+  "prose_2048": {
+    "adaptive_mtp_tps": 214.64,
+    "adaptive_accept_rate": 0.8519
+  }
+}

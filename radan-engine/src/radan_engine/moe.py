@@ -709,7 +709,8 @@ def moe_nvfp4(
         )
     else:
         order = torch.argsort(ids_flat)
-        counts = torch.bincount(ids_flat, minlength=E)
+        counts = torch.zeros(E, device=x.device, dtype=torch.int64)
+        counts.scatter_add_(0, ids_flat.long(), torch.ones_like(ids_flat, dtype=torch.int64))
         ends = counts.cumsum(0)
         starts = ends - counts
         max_tiles = triton.cdiv(M, 64)
@@ -719,6 +720,376 @@ def moe_nvfp4(
         )
         _moe_nvfp4_down_tiled[lambda meta: (E * max_tiles, triton.cdiv(K, meta["BN"]))](
             act, w2_w, w2_s, w2_amax, w2_denom, starts, ends, order, slot_out,
+            K, I, w2_w.stride(0), w2_s.stride(0), MAX_TILES=max_tiles,
+        )
+    return _moe_weighted_reduce(slot_out, topk_weights, M, topk, K, x.dtype)
+
+
+# ==================================================================================================
+# 2b. ModelOpt NVFP4 MoE (Qwen4-35B-A3B: independent gate/up s2 float32 scales, uncapped SwiGLU)
+# ==================================================================================================
+
+@triton.autotune(
+    configs=[triton.Config({"BN": bn, "BK": bk}, num_warps=w) for bn in (16, 32, 64) for bk in (128, 256) for w in (2, 4)],
+    key=["I", "K"])
+@triton.jit
+def _moe_nvfp4_mo_gate_up_m1(
+    x_ptr, w_ptr, sc_ptr, s2_ptr, ids_ptr, act_ptr,
+    I, K, stride_we, stride_se,
+    BN: tl.constexpr, BK: tl.constexpr,
+):
+    slot = tl.program_id(0)
+    e = tl.load(ids_ptr + slot)
+    s2_g = tl.load(s2_ptr + e * 2).to(tl.float32)
+    s2_u = tl.load(s2_ptr + e * 2 + 1).to(tl.float32)
+    rn = tl.program_id(1) * BN + tl.arange(0, BN)
+    nmask = rn < I
+    half_k = K // 2
+    ng_k = K // 16
+    acc_g = tl.zeros((BN,), dtype=tl.float32)
+    acc_u = tl.zeros((BN,), dtype=tl.float32)
+    w_base = w_ptr + e * stride_we
+    s_base = sc_ptr + e * stride_se
+    for k0 in range(0, K, BK):
+        rkb = k0 // 2 + tl.arange(0, BK // 2)
+        bmask = rkb < half_k
+        rg = k0 // 16 + tl.arange(0, BK // 16)
+        gmask = rg < ng_k
+        rk_even = k0 + tl.arange(0, BK // 2) * 2
+        x0 = tl.load(x_ptr + rk_even, mask=rk_even < K, other=0.0).to(tl.float32)
+        x1 = tl.load(x_ptr + rk_even + 1, mask=(rk_even + 1) < K, other=0.0).to(tl.float32)
+
+        row_g = 2 * rn
+        wg = tl.load(w_base + row_g[:, None] * half_k + rkb[None, :], mask=nmask[:, None] & bmask[None, :], other=0, eviction_policy="evict_first").to(tl.int32)
+        sg = tl.load(s_base + row_g[:, None] * ng_k + rg[None, :], mask=nmask[:, None] & gmask[None, :], other=0.0, eviction_policy="evict_first").to(tl.float32)
+        dot_g = _nvfp4_e2m1(wg & 15) * x0[None, :] + _nvfp4_e2m1(wg >> 4) * x1[None, :]
+        acc_g += tl.sum(tl.sum(tl.reshape(dot_g, (BN, BK // 16, 8)), axis=2) * sg, axis=1)
+
+        row_u = 2 * rn + 1
+        wu = tl.load(w_base + row_u[:, None] * half_k + rkb[None, :], mask=nmask[:, None] & bmask[None, :], other=0, eviction_policy="evict_first").to(tl.int32)
+        su = tl.load(s_base + row_u[:, None] * ng_k + rg[None, :], mask=nmask[:, None] & gmask[None, :], other=0.0, eviction_policy="evict_first").to(tl.float32)
+        dot_u = _nvfp4_e2m1(wu & 15) * x0[None, :] + _nvfp4_e2m1(wu >> 4) * x1[None, :]
+        acc_u += tl.sum(tl.sum(tl.reshape(dot_u, (BN, BK // 16, 8)), axis=2) * su, axis=1)
+
+    g = acc_g * s2_g
+    u = acc_u * s2_u
+    out = (g * tl.sigmoid(g) * u).to(tl.bfloat16)
+    tl.store(act_ptr + slot * I + rn, out, mask=nmask)
+
+
+@triton.autotune(
+    configs=[triton.Config({"BN": bn, "BK": bk}, num_warps=w) for bn in (16, 32, 64) for bk in (128, 256, 512) for w in (2, 4)],
+    key=["K", "I"])
+@triton.jit
+def _moe_nvfp4_mo_down_m1(
+    act_ptr, w_ptr, sc_ptr, s2_ptr, ids_ptr, out_ptr,
+    K, I, stride_we, stride_se,
+    BN: tl.constexpr, BK: tl.constexpr,
+):
+    slot = tl.program_id(0)
+    e = tl.load(ids_ptr + slot)
+    s2 = tl.load(s2_ptr + e).to(tl.float32)
+    rn = tl.program_id(1) * BN + tl.arange(0, BN)
+    nmask = rn < K
+    half_i = I // 2
+    ng_i = I // 16
+    acc = tl.zeros((BN,), dtype=tl.float32)
+    w_base = w_ptr + e * stride_we
+    s_base = sc_ptr + e * stride_se
+    a_base = act_ptr + slot * I
+    for k0 in range(0, I, BK):
+        rkb = k0 // 2 + tl.arange(0, BK // 2)
+        bmask = rkb < half_i
+        rg = k0 // 16 + tl.arange(0, BK // 16)
+        gmask = rg < ng_i
+        rk_even = k0 + tl.arange(0, BK // 2) * 2
+        a0 = tl.load(a_base + rk_even, mask=rk_even < I, other=0.0).to(tl.float32)
+        a1 = tl.load(a_base + rk_even + 1, mask=(rk_even + 1) < I, other=0.0).to(tl.float32)
+        w = tl.load(w_base + rn[:, None] * half_i + rkb[None, :], mask=nmask[:, None] & bmask[None, :], other=0, eviction_policy="evict_first").to(tl.int32)
+        s = tl.load(s_base + rn[:, None] * ng_i + rg[None, :], mask=nmask[:, None] & gmask[None, :], other=0.0, eviction_policy="evict_first").to(tl.float32)
+        dot = _nvfp4_e2m1(w & 15) * a0[None, :] + _nvfp4_e2m1(w >> 4) * a1[None, :]
+        acc += tl.sum(tl.sum(tl.reshape(dot, (BN, BK // 16, 8)), axis=2) * s, axis=1)
+    tl.store(out_ptr + slot * K + rn, (acc * s2).to(tl.bfloat16), mask=nmask)
+
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BN": bn, "BK": bk}, num_warps=4, num_stages=st)
+        for bn in (16, 32, 64)
+        for bk in (64, 128, 256)
+        for st in (2, 3)
+    ],
+    key=["I", "K"])
+@triton.jit
+def _moe_nvfp4_mo_gate_up_grouped(
+    x_ptr, w_ptr, sc_ptr, s2_ptr, sorted_exp_ptr, order_ptr, act_ptr,
+    S, topk, I, K, stride_we, stride_se,
+    BN: tl.constexpr, BK: tl.constexpr,
+):
+    pid_s = tl.program_id(0)
+    e = tl.load(sorted_exp_ptr + pid_s)
+    prev_e = tl.load(sorted_exp_ptr + tl.maximum(0, pid_s - 1))
+    if pid_s > 0 and e == prev_e:
+        return
+    s2_g = tl.load(s2_ptr + e * 2).to(tl.float32)
+    s2_u = tl.load(s2_ptr + e * 2 + 1).to(tl.float32)
+
+    r_vec = pid_s + tl.arange(0, 16)
+    e_vec = tl.load(sorted_exp_ptr + r_vec, mask=r_vec < S, other=-1)
+    rmask = (r_vec < S) & (e_vec == e)
+    s_idx = tl.load(order_ptr + r_vec, mask=rmask, other=0)
+    tok_idx = s_idx // topk
+
+    pid_n = tl.program_id(1)
+    rn = pid_n * BN + tl.arange(0, BN)
+    r2n = pid_n * (2 * BN) + tl.arange(0, 2 * BN)
+    nmask = rn < I
+    nmask2 = r2n < (2 * I)
+    half_k = K // 2
+    ng_k = K // 16
+    acc = tl.zeros((16, 2 * BN), dtype=tl.float32)
+    w_base = w_ptr + e * stride_we
+    s_base = sc_ptr + e * stride_se
+
+    for k0 in range(0, K, BK):
+        rkx = k0 + tl.arange(0, BK)
+        xt = tl.load(x_ptr + tok_idx[:, None] * K + rkx[None, :], mask=rmask[:, None] & (rkx[None, :] < K), other=0.0).to(tl.bfloat16)
+        rkb = k0 // 2 + tl.arange(0, BK // 2)
+        bmask = rkb < half_k
+        rg = k0 // 16 + tl.arange(0, BK // 16)
+        gmask = rg < ng_k
+
+        w = tl.load(w_base + r2n[:, None] * half_k + rkb[None, :], mask=nmask2[:, None] & bmask[None, :], other=0, eviction_policy="evict_first")
+        s = tl.load(s_base + r2n[:, None] * ng_k + rg[None, :], mask=nmask2[:, None] & gmask[None, :], other=0.0, eviction_policy="evict_first")
+        acc = tl.dot_scaled(xt, None, "bf16", tl.trans(w), s, "e2m1", acc=acc)
+
+    acc_g, acc_u = tl.split(tl.reshape(acc, (16, BN, 2)))
+    g = acc_g * s2_g
+    u = acc_u * s2_u
+    out = (g * tl.sigmoid(g) * u).to(tl.bfloat16)
+    tl.store(act_ptr + s_idx[:, None] * I + rn[None, :], out, mask=rmask[:, None] & nmask[None, :])
+
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BN": bn, "BK": bk}, num_warps=4, num_stages=st)
+        for bn in (16, 32, 64)
+        for bk in (64, 128, 256)
+        for st in (2, 3)
+    ],
+    key=["K", "I"])
+@triton.jit
+def _moe_nvfp4_mo_down_grouped(
+    act_ptr, w_ptr, sc_ptr, s2_ptr, sorted_exp_ptr, order_ptr, out_ptr,
+    S, K, I, stride_we, stride_se,
+    BN: tl.constexpr, BK: tl.constexpr,
+):
+    pid_s = tl.program_id(0)
+    e = tl.load(sorted_exp_ptr + pid_s)
+    prev_e = tl.load(sorted_exp_ptr + tl.maximum(0, pid_s - 1))
+    if pid_s > 0 and e == prev_e:
+        return
+    s2 = tl.load(s2_ptr + e).to(tl.float32)
+
+    r_vec = pid_s + tl.arange(0, 16)
+    e_vec = tl.load(sorted_exp_ptr + r_vec, mask=r_vec < S, other=-1)
+    rmask = (r_vec < S) & (e_vec == e)
+    s_idx = tl.load(order_ptr + r_vec, mask=rmask, other=0)
+
+    rn = tl.program_id(1) * BN + tl.arange(0, BN)
+    nmask = rn < K
+    half_i = I // 2
+    ng_i = I // 16
+    acc = tl.zeros((16, BN), dtype=tl.float32)
+    w_base = w_ptr + e * stride_we
+    s_base = sc_ptr + e * stride_se
+
+    for k0 in range(0, I, BK):
+        rkx = k0 + tl.arange(0, BK)
+        at = tl.load(act_ptr + s_idx[:, None] * I + rkx[None, :], mask=rmask[:, None] & (rkx[None, :] < I), other=0.0).to(tl.bfloat16)
+        rkb = k0 // 2 + tl.arange(0, BK // 2)
+        bmask = rkb < half_i
+        rg = k0 // 16 + tl.arange(0, BK // 16)
+        gmask = rg < ng_i
+        w = tl.load(w_base + rn[:, None] * half_i + rkb[None, :], mask=nmask[:, None] & bmask[None, :], other=0, eviction_policy="evict_first")
+        s = tl.load(s_base + rn[:, None] * ng_i + rg[None, :], mask=nmask[:, None] & gmask[None, :], other=0.0, eviction_policy="evict_first")
+        acc = tl.dot_scaled(at, None, "bf16", tl.trans(w), s, "e2m1", acc=acc)
+
+    tl.store(out_ptr + s_idx[:, None] * K + rn[None, :], (acc * s2).to(tl.bfloat16), mask=rmask[:, None] & nmask[None, :])
+
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BN": bn, "BK": bk}, num_warps=4, num_stages=st)
+        for bn in (16, 32)
+        for bk in (64, 128)
+        for st in (2,)
+    ],
+    key=["I", "K"])
+@triton.jit
+def _moe_nvfp4_mo_gate_up_tiled(
+    x_ptr, w_ptr, sc_ptr, s2_ptr, starts_ptr, ends_ptr, order_ptr, act_ptr,
+    topk, I, K, stride_we, stride_se, MAX_TILES: tl.constexpr,
+    BN: tl.constexpr, BK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    e = pid // MAX_TILES
+    tile_t = pid % MAX_TILES
+    t0 = tl.load(starts_ptr + e) + tile_t * 64
+    end_e = tl.load(ends_ptr + e)
+    if t0 >= end_e:
+        return
+    s2_g = tl.load(s2_ptr + e * 2).to(tl.float32)
+    s2_u = tl.load(s2_ptr + e * 2 + 1).to(tl.float32)
+
+    r_vec = t0 + tl.arange(0, 64)
+    rmask = r_vec < end_e
+    s_idx = tl.load(order_ptr + r_vec, mask=rmask, other=0)
+    tok_idx = s_idx // topk
+
+    pid_n = tl.program_id(1)
+    rn = pid_n * BN + tl.arange(0, BN)
+    r2n = pid_n * (2 * BN) + tl.arange(0, 2 * BN)
+    nmask = rn < I
+    nmask2 = r2n < (2 * I)
+    half_k = K // 2
+    ng_k = K // 16
+    acc = tl.zeros((64, 2 * BN), dtype=tl.float32)
+    w_base = w_ptr + e * stride_we
+    s_base = sc_ptr + e * stride_se
+
+    for k0 in range(0, K, BK):
+        rkx = k0 + tl.arange(0, BK)
+        xt = tl.load(x_ptr + tok_idx[:, None] * K + rkx[None, :], mask=rmask[:, None] & (rkx[None, :] < K), other=0.0).to(tl.bfloat16)
+        rkb = k0 // 2 + tl.arange(0, BK // 2)
+        bmask = rkb < half_k
+        rg = k0 // 16 + tl.arange(0, BK // 16)
+        gmask = rg < ng_k
+
+        w = tl.load(w_base + r2n[:, None] * half_k + rkb[None, :], mask=nmask2[:, None] & bmask[None, :], other=0, eviction_policy="evict_first")
+        s = tl.load(s_base + r2n[:, None] * ng_k + rg[None, :], mask=nmask2[:, None] & gmask[None, :], other=0.0, eviction_policy="evict_first")
+        acc = tl.dot_scaled(xt, None, "bf16", tl.trans(w), s, "e2m1", acc=acc)
+
+    acc_g, acc_u = tl.split(tl.reshape(acc, (64, BN, 2)))
+    g = acc_g * s2_g
+    u = acc_u * s2_u
+    out = (g * tl.sigmoid(g) * u).to(tl.bfloat16)
+    tl.store(act_ptr + s_idx[:, None] * I + rn[None, :], out, mask=rmask[:, None] & nmask[None, :])
+
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BN": bn, "BK": bk}, num_warps=4, num_stages=st)
+        for bn in (16, 32, 64)
+        for bk in (64, 128)
+        for st in (2,)
+    ],
+    key=["K", "I"])
+@triton.jit
+def _moe_nvfp4_mo_down_tiled(
+    act_ptr, w_ptr, sc_ptr, s2_ptr, starts_ptr, ends_ptr, order_ptr, out_ptr,
+    K, I, stride_we, stride_se, MAX_TILES: tl.constexpr,
+    BN: tl.constexpr, BK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    e = pid // MAX_TILES
+    tile_t = pid % MAX_TILES
+    t0 = tl.load(starts_ptr + e) + tile_t * 64
+    end_e = tl.load(ends_ptr + e)
+    if t0 >= end_e:
+        return
+    s2 = tl.load(s2_ptr + e).to(tl.float32)
+
+    r_vec = t0 + tl.arange(0, 64)
+    rmask = r_vec < end_e
+    s_idx = tl.load(order_ptr + r_vec, mask=rmask, other=0)
+
+    rn = tl.program_id(1) * BN + tl.arange(0, BN)
+    nmask = rn < K
+    half_i = I // 2
+    ng_i = I // 16
+    acc = tl.zeros((64, BN), dtype=tl.float32)
+    w_base = w_ptr + e * stride_we
+    s_base = sc_ptr + e * stride_se
+
+    for k0 in range(0, I, BK):
+        rkx = k0 + tl.arange(0, BK)
+        at = tl.load(act_ptr + s_idx[:, None] * I + rkx[None, :], mask=rmask[:, None] & (rkx[None, :] < I), other=0.0).to(tl.bfloat16)
+        rkb = k0 // 2 + tl.arange(0, BK // 2)
+        bmask = rkb < half_i
+        rg = k0 // 16 + tl.arange(0, BK // 16)
+        gmask = rg < ng_i
+        w = tl.load(w_base + rn[:, None] * half_i + rkb[None, :], mask=nmask[:, None] & bmask[None, :], other=0, eviction_policy="evict_first")
+        s = tl.load(s_base + rn[:, None] * ng_i + rg[None, :], mask=nmask[:, None] & gmask[None, :], other=0.0, eviction_policy="evict_first")
+        acc = tl.dot_scaled(at, None, "bf16", tl.trans(w), s, "e2m1", acc=acc)
+
+    tl.store(out_ptr + s_idx[:, None] * K + rn[None, :], (acc * s2).to(tl.bfloat16), mask=rmask[:, None] & nmask[None, :])
+
+
+def _dequant_nvfp4_mo_expert(w_u8: torch.Tensor, sc_f8: torch.Tensor, scale2: torch.Tensor) -> torch.Tensor:
+    """Dequantize a single ModelOpt NVFP4 expert weight tensor with float32 per-tensor scale2."""
+    lut = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6], device=w_u8.device, dtype=torch.float32)
+    rows, half_c = w_u8.shape
+    vals = torch.empty((rows, half_c * 2), device=w_u8.device, dtype=torch.float32)
+    vals[:, 0::2] = lut[(w_u8 & 15).long()]
+    vals[:, 1::2] = lut[(w_u8 >> 4).long()]
+    vals = vals.view(rows, -1, 16) * sc_f8.float()[..., None]
+    return (vals.view(rows, half_c * 2) * scale2.float()).to(torch.bfloat16)
+
+
+def moe_nvfp4_modelopt(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13_w: torch.Tensor,
+    w13_s: torch.Tensor,
+    w13_s2: torch.Tensor,
+    w2_w: torch.Tensor,
+    w2_s: torch.Tensor,
+    w2_s2: torch.Tensor,
+) -> torch.Tensor:
+    """ModelOpt NVFP4 MoE (interleaved gate/up rows, block-16 E4M3FN scales + per-tensor float32 s2, uncapped SwiGLU)."""
+    M, K = x.shape
+    topk = topk_ids.shape[1]
+    E, two_I, _ = w13_w.shape
+    I = two_I // 2
+    x = x.contiguous()
+    ids_flat = topk_ids.reshape(-1)
+    act = torch.empty((M * topk, I), device=x.device, dtype=torch.bfloat16)
+    slot_out = torch.empty((M * topk, K), device=x.device, dtype=torch.bfloat16)
+    if M == 1:
+        _moe_nvfp4_mo_gate_up_m1[lambda meta: (topk, triton.cdiv(I, meta["BN"]))](
+            x, w13_w, w13_s, w13_s2, ids_flat, act,
+            I, K, w13_w.stride(0), w13_s.stride(0),
+        )
+        _moe_nvfp4_mo_down_m1[lambda meta: (topk, triton.cdiv(K, meta["BN"]))](
+            act, w2_w, w2_s, w2_s2, ids_flat, slot_out,
+            K, I, w2_w.stride(0), w2_s.stride(0),
+        )
+    elif M <= 16:
+        S = M * topk
+        sorted_exp, order = torch.sort(ids_flat)
+        _moe_nvfp4_mo_gate_up_grouped[lambda meta: (S, triton.cdiv(I, meta["BN"]))](
+            x, w13_w, w13_s, w13_s2, sorted_exp, order, act,
+            S, topk, I, K, w13_w.stride(0), w13_s.stride(0),
+        )
+        _moe_nvfp4_mo_down_grouped[lambda meta: (S, triton.cdiv(K, meta["BN"]))](
+            act, w2_w, w2_s, w2_s2, sorted_exp, order, slot_out,
+            S, K, I, w2_w.stride(0), w2_s.stride(0),
+        )
+    else:
+        order = torch.argsort(ids_flat)
+        counts = torch.zeros(E, device=x.device, dtype=torch.int64)
+        counts.scatter_add_(0, ids_flat.long(), torch.ones_like(ids_flat, dtype=torch.int64))
+        ends = counts.cumsum(0)
+        starts = ends - counts
+        max_tiles = triton.cdiv(M, 64)
+        _moe_nvfp4_mo_gate_up_tiled[lambda meta: (E * max_tiles, triton.cdiv(I, meta["BN"]))](
+            x, w13_w, w13_s, w13_s2, starts, ends, order, act,
+            topk, I, K, w13_w.stride(0), w13_s.stride(0), MAX_TILES=max_tiles,
+        )
+        _moe_nvfp4_mo_down_tiled[lambda meta: (E * max_tiles, triton.cdiv(K, meta["BN"]))](
+            act, w2_w, w2_s, w2_s2, starts, ends, order, slot_out,
             K, I, w2_w.stride(0), w2_s.stride(0), MAX_TILES=max_tiles,
         )
     return _moe_weighted_reduce(slot_out, topk_weights, M, topk, K, x.dtype)
@@ -1036,7 +1407,8 @@ def moe_mxfp8(
         )
     else:
         order = torch.argsort(ids_flat)
-        counts = torch.bincount(ids_flat, minlength=E)
+        counts = torch.zeros(E, device=x.device, dtype=torch.int64)
+        counts.scatter_add_(0, ids_flat.long(), torch.ones_like(ids_flat, dtype=torch.int64))
         ends = counts.cumsum(0)
         starts = ends - counts
         max_tiles = triton.cdiv(M, 64)

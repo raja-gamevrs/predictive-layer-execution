@@ -836,3 +836,121 @@ def w8_fp8(x: torch.Tensor, w_f8: torch.Tensor, w_scale: torch.Tensor) -> torch.
         return y.view(*orig[:-1], N)
     w_bf = (w_f8.float() * w_scale.float()).to(x2.dtype)
     return torch.nn.functional.linear(x2, w_bf).view(*orig[:-1], N)
+
+
+def fp8_row_quantize(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize 2D weight (N, K) -> (w_f8 float8_e4m3fn (N, K), row_scale float32 (N,)) per output row."""
+    wf = w.detach().float()
+    amax = wf.abs().amax(dim=1).clamp_min(1e-12)
+    row_scale = (amax / 448.0).to(torch.float32).contiguous()
+    w_f8 = (wf / row_scale[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+    return w_f8, row_scale
+
+
+@triton.autotune(
+    configs=[triton.Config({"BN": bn, "BK": bk}, num_warps=4, num_stages=st) for bn in (32, 64, 128) for bk in (128, 256) for st in (2, 3)],
+    key=["N", "K"])
+@triton.jit
+def _gemm_fp8_row_small(x_ptr, w_ptr, rs_ptr, y_ptr, M, N, K, BN: tl.constexpr, BK: tl.constexpr):
+    rm = tl.arange(0, 16)
+    rn = tl.program_id(0) * BN + tl.arange(0, BN)
+    mmask, nmask = rm < M, rn < N
+    one_sc = tl.full((BN, BK // 32), 127, dtype=tl.uint8)
+    acc = tl.zeros((16, BN), dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        rk = k0 + tl.arange(0, BK)
+        kmask = rk < K
+        xt = tl.load(x_ptr + rm[:, None] * K + rk[None, :], mask=mmask[:, None] & kmask[None, :], other=0.0).to(tl.bfloat16)
+        w = tl.load(w_ptr + rn[:, None] * K + rk[None, :], mask=nmask[:, None] & kmask[None, :], other=0.0, eviction_policy="evict_first")
+        acc = tl.dot_scaled(xt, None, "bf16", tl.trans(w), one_sc, "e4m3", acc=acc)
+    rs = tl.load(rs_ptr + rn, mask=nmask, other=0.0).to(tl.float32)
+    tl.store(y_ptr + rm[:, None] * N + rn[None, :], (acc * rs[None, :]).to(tl.bfloat16), mask=mmask[:, None] & nmask[None, :])
+
+
+@triton.autotune(
+    configs=[triton.Config({"BN": bn, "BK": bk}, num_warps=4, num_stages=st) for bn in (16, 32, 64) for bk in (128, 256) for st in (2, 3)],
+    key=["N", "K", "SPLIT_K"])
+@triton.jit
+def _gemm_fp8_row_small_splitk(x_ptr, w_ptr, part_ptr, M, N, K, SPLIT_K: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    pid_n = tl.program_id(0)
+    sk = tl.program_id(1)
+    rm = tl.arange(0, 16)
+    rn = pid_n * BN + tl.arange(0, BN)
+    mmask, nmask = rm < M, rn < N
+    one_sc = tl.full((BN, BK // 32), 127, dtype=tl.uint8)
+    acc = tl.zeros((16, BN), dtype=tl.float32)
+    k_per_sk = K // SPLIT_K
+    k_start = sk * k_per_sk
+    for k_off in range(0, k_per_sk, BK):
+        rk = k_start + k_off + tl.arange(0, BK)
+        kmask = rk < (k_start + k_per_sk)
+        xt = tl.load(x_ptr + rm[:, None] * K + rk[None, :], mask=mmask[:, None] & kmask[None, :], other=0.0).to(tl.bfloat16)
+        w = tl.load(w_ptr + rn[:, None] * K + rk[None, :], mask=nmask[:, None] & kmask[None, :], other=0.0, eviction_policy="evict_first")
+        acc = tl.dot_scaled(xt, None, "bf16", tl.trans(w), one_sc, "e4m3", acc=acc)
+    tl.store(part_ptr + sk * (16 * N) + rm[:, None] * N + rn[None, :], acc, mask=mmask[:, None] & nmask[None, :])
+
+
+@triton.jit
+def _fp8_row_splitk_reduce(part_ptr, rs_ptr, y_ptr, N, SPLIT_K: tl.constexpr, BN: tl.constexpr):
+    m = tl.program_id(0)
+    rn = tl.program_id(1) * BN + tl.arange(0, BN)
+    nmask = rn < N
+    acc = tl.zeros((BN,), dtype=tl.float32)
+    for sk in tl.static_range(SPLIT_K):
+        acc += tl.load(part_ptr + sk * (16 * N) + m * N + rn, mask=nmask, other=0.0)
+    rs = tl.load(rs_ptr + rn, mask=nmask, other=0.0).to(tl.float32)
+    tl.store(y_ptr + m * N + rn, (acc * rs).to(tl.bfloat16), mask=nmask)
+
+
+_FP8_SPLITK_BUFS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
+
+
+@triton.autotune(
+    configs=[triton.Config({"BM": 64, "BN": bn, "BK": bk}, num_warps=w, num_stages=st) for bn in (64, 128) for bk in (128, 256) for w in (4, 8) for st in (2, 3)],
+    key=["m_bucket", "N", "K"])
+@triton.jit
+def _gemm_fp8_row_prefill(x_ptr, w_ptr, rs_ptr, y_ptr, M, N, K, m_bucket, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    rm = tl.program_id(0) * BM + tl.arange(0, BM)
+    rn = tl.program_id(1) * BN + tl.arange(0, BN)
+    mmask, nmask = rm < M, rn < N
+    one_sc = tl.full((BN, BK // 32), 127, dtype=tl.uint8)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        rk = k0 + tl.arange(0, BK)
+        kmask = rk < K
+        xt = tl.load(x_ptr + rm[:, None] * K + rk[None, :], mask=mmask[:, None] & kmask[None, :], other=0.0).to(tl.bfloat16)
+        w = tl.load(w_ptr + rn[:, None] * K + rk[None, :], mask=nmask[:, None] & kmask[None, :], other=0.0, eviction_policy="evict_first")
+        acc = tl.dot_scaled(xt, None, "bf16", tl.trans(w), one_sc, "e4m3", acc=acc)
+    rs = tl.load(rs_ptr + rn, mask=nmask, other=0.0).to(tl.float32)
+    tl.store(y_ptr + rm[:, None] * N + rn[None, :], (acc * rs[None, :]).to(tl.bfloat16), mask=mmask[:, None] & nmask[None, :])
+
+
+def w8_fp8_row(x: torch.Tensor, w_f8: torch.Tensor, row_scale: torch.Tensor) -> torch.Tensor:
+    """x (..., K) BF16 @ (w_f8 * row_scale[:, None])^T -> (..., N) BF16 via sm_120 tl.dot_scaled."""
+    orig = x.shape
+    K = orig[-1]
+    x2 = x.contiguous().view(-1, K)
+    M = x2.shape[0]
+    N = w_f8.shape[0]
+    if x2.is_cuda and w_f8.is_contiguous() and (K % 32 == 0):
+        y = torch.empty((M, N), device=x.device, dtype=torch.bfloat16)
+        if M <= 16:
+            split_k = 8 if (N <= 512 and K >= 2048) else (4 if (N <= 4096 and K >= 1024) else 1)
+            if split_k > 1 and (K % (split_k * 128) == 0):
+                bkey = (x.device, split_k, N)
+                part = _FP8_SPLITK_BUFS.get(bkey)
+                if part is None:
+                    part = torch.empty((split_k, 16, N), device=x.device, dtype=torch.float32)
+                    _FP8_SPLITK_BUFS[bkey] = part
+                _gemm_fp8_row_small_splitk[lambda meta: (triton.cdiv(N, meta["BN"]), split_k)](
+                    x2, w_f8, part, M, N, K, split_k
+                )
+                _fp8_row_splitk_reduce[(M, triton.cdiv(N, 256))](part, row_scale, y, N, SPLIT_K=split_k, BN=256, num_warps=4)
+            else:
+                _gemm_fp8_row_small[lambda meta: (triton.cdiv(N, meta["BN"]),)](x2, w_f8, row_scale, y, M, N, K)
+        else:
+            m_bucket = 64 if M <= 64 else 512
+            _gemm_fp8_row_prefill[lambda meta: (triton.cdiv(M, meta["BM"]), triton.cdiv(N, meta["BN"]))](x2, w_f8, row_scale, y, M, N, K, m_bucket)
+        return y.view(*orig[:-1], N)
+    w_bf = (w_f8.float() * row_scale[:, None]).to(x2.dtype)
+    return torch.nn.functional.linear(x2, w_bf).view(*orig[:-1], N)

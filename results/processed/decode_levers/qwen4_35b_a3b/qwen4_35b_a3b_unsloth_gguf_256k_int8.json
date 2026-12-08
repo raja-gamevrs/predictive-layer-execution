@@ -1,0 +1,64 @@
+{
+  "model": "G:\\models\\unsloth\\Qwen4-35B-A3B-GGUF\\UD-Q4_K_M\\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "kv_mode": "int8",
+  "dense_quant": "fp8_row",
+  "vram_stats": {
+    "free_gb": 3.1525917053222656,
+    "total_gb": 31.81585693359375,
+    "used_gb": 28.663265228271484,
+    "torch_alloc_gb": 23.734814167022705,
+    "torch_reserved_gb": 24.498046875
+  },
+  "sample": "I need to understand the architectural relationship between Gated DeltaNet and sparse attention mechanisms in modern transformer models. Specifically, I want to know if they are used together",
+  "exactness": {
+    "batch_invariant_k2_mismatches": 0,
+    "plain": {
+      "violations": 0,
+      "near_ties": 3,
+      "graph_mismatches": 0,
+      "tokens_per_s": 127.67
+    },
+    "spec_k2_graph_mismatches": 0,
+    "k=2": {
+      "violations": 1,
+      "near_ties": 3,
+      "match_plain": "5/32",
+      "accept_rate": 0.4545,
+      "tokens_per_s": 43.21
+    },
+    "k=3": {
+      "violations": 0,
+      "near_ties": 1,
+      "match_plain": "4/32",
+      "accept_rate": 0.4048,
+      "tokens_per_s": 43.53
+    },
+    "k=4": {
+      "violations": 0,
+      "near_ties": 3,
+      "match_plain": "26/32",
+      "accept_rate": 0.36,
+      "tokens_per_s": 47.7
+    },
+    "adaptive": {
+      "violations": 0,
+      "near_ties": 1,
+      "match_plain": "4/32",
+      "accept_rate": 0.3902,
+      "tokens_per_s": 119.32
+    }
+  },
+  "contexts": {
+    "262144": {
+      "plain_tps": 108.9,
+      "plain_prefill_s": 116.116,
+      "prefill_tps": 2257.6,
+      "adaptive_mtp_tps": 147.01,
+      "adaptive_accept_rate": 0.5417,
+      "adaptive_prefill_s": 116.116,
+      "violations": 0,
+      "near_ties": 0,
+      "match_plain": "64/64"
+    }
+  }
+}

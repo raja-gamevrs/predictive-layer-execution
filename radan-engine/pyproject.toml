@@ -20,9 +20,14 @@ dependencies = [
 
 [project.optional-dependencies]
 packed = ["compressed-tensors"]   # Qwen3.5 / 3.8 packed INT4 checkpoints (e.g. RedHatAI/Qwen3.8-27B-INT4)
+cli = ["typer", "rich"]
 
 [project.scripts]
-radan-engine = "radan_engine.__main__:main"
+radan = "radan_engine.cli:main"
+radan-engine = "radan_engine.cli:main"
+
+[tool.setuptools.package-data]
+radan_engine = ["*.html", "ui_dist/*", "ui_dist/assets/*"]
 
 [project.urls]
 Repository = "https://github.com/raja-gamevrs/predictive-layer-execution/tree/main/radan-engine"
