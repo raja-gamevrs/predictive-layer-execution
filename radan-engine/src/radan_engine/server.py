@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -190,6 +191,9 @@ class InferenceRequest:
     decode_s: float = 0.0
     tokens_per_s: float = 0.0
     accept_rate: float | None = None
+    prefix_hit_tokens: int = 0
+    lookup_drafted: int = 0
+    lookup_accepted: int = 0
     finish_reason: str = "stop"
     slot_id: int | None = None
     status_label: str = "queued"
@@ -210,14 +214,81 @@ def _reset_idle_slot(batched_eng: Any, b: int):
     kv_pool = getattr(batched_eng, "kv_pool", None)
     if kv_pool is None:
         return
-    if hasattr(kv_pool, "cur_len_gpu"):
-        kv_pool.cur_len_gpu[b] = 0
-    if hasattr(kv_pool, "cur_len_host"):
-        kv_pool.cur_len_host[b] = 0
-    if hasattr(kv_pool, "cur_box"):
-        kv_pool.cur_box[:, b] = 0
-    if hasattr(kv_pool, "cur_slot_in_box"):
-        kv_pool.cur_slot_in_box[:, b] = 0
+    ctx = torch.inference_mode() if torch is not None else contextlib.nullcontext()
+    with ctx:
+        if hasattr(kv_pool, "cur_len_gpu"):
+            kv_pool.cur_len_gpu[b] = 0
+        if hasattr(kv_pool, "cur_len_host"):
+            kv_pool.cur_len_host[b] = 0
+        if hasattr(kv_pool, "cur_box"):
+            kv_pool.cur_box[:, b] = 0
+        if hasattr(kv_pool, "cur_slot_in_box"):
+            kv_pool.cur_slot_in_box[:, b] = 0
+
+
+def _release_loaded_objects(*objs: Any):
+    """Break all tensor/graph references on loaded engines/decoders and reclaim GPU VRAM."""
+    visited: set[int] = set()
+    queue_objs: list[Any] = [o for o in objs if o is not None]
+    while queue_objs:
+        obj = queue_objs.pop()
+        if obj is None or id(obj) in visited:
+            continue
+        visited.add(id(obj))
+        for attr in (
+            "_qwen4_runner",
+            "_mtp",
+            "_mtp_head",
+            "_assistant",
+            "_dspark",
+            "_dspark_drafter",
+            "dec",
+            "model",
+            "kv_pool",
+            "idx_state",
+            "kv",
+            "mtp",
+            "layers",
+            "_v_graphs",
+            "_s_graphs",
+            "_d_graphs",
+            "_v_bufs",
+            "_s_buf",
+            "_graph",
+        ):
+            try:
+                child = getattr(obj, attr, None)
+            except Exception:
+                child = None
+            if child is not None:
+                if isinstance(child, list):
+                    child.clear()
+                elif isinstance(child, dict):
+                    child.clear()
+                elif not isinstance(child, (int, float, str, bool, bytes)):
+                    queue_objs.append(child)
+        try:
+            d = getattr(obj, "__dict__", None)
+            if isinstance(d, dict):
+                d.clear()
+        except Exception:
+            pass
+    objs = ()
+    gc.collect()
+    gc.collect()
+    if torch is not None and torch.cuda.is_available():
+        try:
+            torch.cuda.synchronize()
+        except Exception:
+            pass
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+        try:
+            torch.cuda.ipc_collect()
+        except Exception:
+            pass
 
 
 def _collect_eos_ids(tokenizer: Any, model: Any = None) -> set[int]:
@@ -307,6 +378,15 @@ class ServingRuntime:
         self.batch_size: int = 1
         self.tri_budget: int = 4096
         self.vram_ceiling_gb: float = 30.0
+        self.draft: str = "auto"
+        self.weights: str = "auto"
+        self.k: int | None = None
+        self.draft_window: int | None = None
+        self.cuda_graphs: bool = True
+        self.warmup: bool = True
+        self.prefix_cache: bool = True
+        self.prompt_lookup: bool = True
+        self.adaptive_k: bool = True
         self.load_elapsed_s: float = 0.0
 
         self._engine: Engine | None = None
@@ -320,6 +400,7 @@ class ServingRuntime:
         self._worker_stop = threading.Event()
         self._worker_thread: threading.Thread | None = None
         self._load_thread: threading.Thread | None = None
+        self._load_gen: int = 0
 
         self._slot_states: list[str] = ["idle"]
         self._slot_req_ids: list[str | None] = [None]
@@ -344,7 +425,7 @@ class ServingRuntime:
                 self._models_cache = scan_models(self.models_dir)
             return [m.to_dict() for m in self._models_cache]
 
-    def _stop_worker_locked(self):
+    def _stop_worker_locked(self) -> threading.Thread | None:
         self._worker_stop.set()
         for req in list(self._requests.values()):
             if not req.done_event.is_set():
@@ -358,13 +439,16 @@ class ServingRuntime:
             except queue.Empty:
                 break
         wt = self._worker_thread
-        if wt is not None and wt.is_alive() and wt is not threading.current_thread():
-            wt.join(timeout=5.0)
         self._worker_thread = None
+        return wt
 
     def unload_model(self):
         with self._lock:
-            self._stop_worker_locked()
+            self._load_gen += 1
+            wt = self._stop_worker_locked()
+            old_eng = self._engine
+            old_beng = self._batched_eng
+            old_bdec = self._batched_dec
             self._engine = None
             self._batched_eng = None
             self._batched_dec = None
@@ -382,9 +466,18 @@ class ServingRuntime:
             self._slot_req_ids = [None]
             self._slot_pos_view = [0]
             self._slot_gen_view = [0]
+        if wt is not None and wt.is_alive() and wt is not threading.current_thread():
+            wt.join(timeout=5.0)
+        _release_loaded_objects(old_eng, old_beng, old_bdec)
+        old_eng = None
+        old_beng = None
+        old_bdec = None
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if torch is not None and torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     def load_model(
         self,
@@ -396,16 +489,32 @@ class ServingRuntime:
         max_context: int = 32768,
         draft: str = "auto",
         weights: str = "auto",
+        k: int | None = None,
+        draft_window: int | None = None,
+        cuda_graphs: bool = True,
+        warmup: bool = True,
+        prefix_cache: bool = True,
+        prompt_lookup: bool = True,
+        adaptive_k: bool = True,
         vram_ceiling_gb: float = 30.0,
         calib_path: str | None = None,
         assistant_path: str | None = None,
         tokenizer_path: str | None = None,
+        _expected_gen: int | None = None,
     ) -> dict:
         if mode not in ("single", "tri", "boxed"):
             raise ValueError(f"Unknown serving mode {mode!r}; expected 'single', 'tri', or 'boxed'")
 
         with self._lock:
-            self._stop_worker_locked()
+            if _expected_gen is None:
+                self._load_gen += 1
+                my_gen = self._load_gen
+            else:
+                my_gen = _expected_gen
+            wt = self._stop_worker_locked()
+            old_eng = self._engine
+            old_beng = self._batched_eng
+            old_bdec = self._batched_dec
             self._engine = None
             self._batched_eng = None
             self._batched_dec = None
@@ -413,10 +522,22 @@ class ServingRuntime:
             self.error_msg = None
             self.mode = mode
             self.model_id = model_spec
+            self.draft = draft
+            self.weights = weights
+            self.k = k
+            self.draft_window = draft_window
+            self.cuda_graphs = bool(cuda_graphs)
+            self.warmup = bool(warmup)
+            self.prefix_cache = bool(prefix_cache)
+            self.prompt_lookup = bool(prompt_lookup)
+            self.adaptive_k = bool(adaptive_k)
 
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if wt is not None and wt.is_alive() and wt is not threading.current_thread():
+            wt.join(timeout=5.0)
+        _release_loaded_objects(old_eng, old_beng, old_bdec)
+        old_eng = None
+        old_beng = None
+        old_bdec = None
 
         t0 = time.perf_counter()
         try:
@@ -430,31 +551,46 @@ class ServingRuntime:
                     max_context=max_context,
                     draft=draft,
                     weights=weights,
+                    k=k,
+                    draft_window=draft_window,
+                    cuda_graphs=bool(cuda_graphs),
+                    warmup=bool(warmup),
+                    prefix_cache=bool(prefix_cache),
+                    prompt_lookup=bool(prompt_lookup),
+                    adaptive_k=bool(adaptive_k),
                     vram_ceiling_gb=vram_ceiling_gb,
                     calib_path=calib_path,
                     assistant_path=assistant_path,
                     tokenizer_path=tokenizer_path,
                 )
                 with self._lock:
-                    self.model_path = res.get("model_path", model_spec)
-                    self.model_id = res.get("model_id", model_spec)
-                    self.family = res.get("family", "mock")
-                    self.kv_mode = res.get("kv_mode", kv_mode)
-                    self.max_context = int(res.get("max_context", max_context))
-                    self.vram_ceiling_gb = float(vram_ceiling_gb)
-                    self.tri_budget = int(tri_budget)
-                    if mode == "single":
-                        self._engine = res["engine"]
-                        self._tokenizer = res.get("tokenizer", getattr(self._engine, "tokenizer", None))
-                        self.batch_size = 1
+                    if my_gen != self._load_gen:
+                        _stale_eng = res.get("engine")
+                        _stale_beng = res.get("batched_engine")
                     else:
-                        self._batched_eng = res["batched_engine"]
-                        self._tokenizer = res.get("tokenizer")
-                        self.batch_size = int(getattr(self._batched_eng, "B", batch_size))
-                    self._eos_ids = _collect_eos_ids(self._tokenizer, getattr(self._engine, "model", None))
-                    self._init_slots_and_worker_locked()
-                    self.load_elapsed_s = round(time.perf_counter() - t0, 2)
-                    self.state = "ready"
+                        _stale_eng = None
+                        _stale_beng = None
+                        self.model_path = res.get("model_path", model_spec)
+                        self.model_id = res.get("model_id", model_spec)
+                        self.family = res.get("family", "mock")
+                        self.kv_mode = res.get("kv_mode", kv_mode)
+                        self.max_context = int(res.get("max_context", max_context))
+                        self.vram_ceiling_gb = float(vram_ceiling_gb)
+                        self.tri_budget = int(tri_budget)
+                        if mode == "single":
+                            self._engine = res["engine"]
+                            self._tokenizer = res.get("tokenizer", getattr(self._engine, "tokenizer", None))
+                            self.batch_size = 1
+                        else:
+                            self._batched_eng = res["batched_engine"]
+                            self._tokenizer = res.get("tokenizer")
+                            self.batch_size = int(getattr(self._batched_eng, "B", batch_size))
+                        self._eos_ids = _collect_eos_ids(self._tokenizer, getattr(self._engine, "model", None))
+                        self._init_slots_and_worker_locked()
+                        self.load_elapsed_s = round(time.perf_counter() - t0, 2)
+                        self.state = "ready"
+                if _stale_eng is not None or _stale_beng is not None:
+                    _release_loaded_objects(_stale_eng, _stale_beng)
                 return self.status()
 
             resolved_path, discovered_asst = resolve_model_path(model_spec, self.models_dir)
@@ -466,26 +602,48 @@ class ServingRuntime:
                     resolved_path,
                     weights=weights,
                     draft=draft,
+                    k=k,
                     max_context=max_context,
                     vram_ceiling_gb=vram_ceiling_gb,
                     kv_mode=kv_mode,
                     tokenizer_path=tokenizer_path,
                     assistant_path=asst,
+                    draft_window=draft_window,
+                    cuda_graphs=bool(cuda_graphs),
+                    warmup=bool(warmup),
+                    prefix_cache=bool(prefix_cache),
+                    prompt_lookup=bool(prompt_lookup),
+                    adaptive_k=bool(adaptive_k),
                 )
+                stale = False
                 with self._lock:
-                    self._engine = eng
-                    self._tokenizer = eng.tokenizer
-                    self._eos_ids = eng._eos_ids()
-                    self.model_path = resolved_path
-                    self.model_id = self._friendly_id(resolved_path, model_spec)
-                    self.family = eng.family
-                    self.kv_mode = eng.kv_mode
-                    self.max_context = max_context
-                    self.vram_ceiling_gb = float(vram_ceiling_gb)
-                    self.batch_size = 1
-                    self._init_slots_and_worker_locked()
-                    self.load_elapsed_s = round(time.perf_counter() - t0, 2)
-                    self.state = "ready"
+                    if my_gen != self._load_gen:
+                        stale = True
+                    else:
+                        self._engine = eng
+                        self._tokenizer = eng.tokenizer
+                        self._eos_ids = eng._eos_ids()
+                        self.model_path = resolved_path
+                        self.model_id = self._friendly_id(resolved_path, model_spec)
+                        self.family = eng.family
+                        self.kv_mode = eng.kv_mode
+                        self.draft = eng.draft
+                        self.weights = eng.weights
+                        self.k = eng.k
+                        self.draft_window = eng.draft_window
+                        self.cuda_graphs = eng.cuda_graphs
+                        self.warmup = eng.warmup
+                        self.prefix_cache = eng.prefix_cache
+                        self.prompt_lookup = eng.prompt_lookup
+                        self.adaptive_k = eng.adaptive_k
+                        self.max_context = max_context
+                        self.vram_ceiling_gb = float(vram_ceiling_gb)
+                        self.batch_size = 1
+                        self._init_slots_and_worker_locked()
+                        self.load_elapsed_s = round(time.perf_counter() - t0, 2)
+                        self.state = "ready"
+                if stale:
+                    _release_loaded_objects(eng)
                 return self.status()
 
             # Batched modes: TriKV / BoxedKV (Qwen4-35B-A3B)
@@ -496,6 +654,7 @@ class ServingRuntime:
                 )
             guard = VRAMGuard(ceiling_gb=vram_ceiling_gb)
             eff_kv = "int4" if kv_mode == "auto" else kv_mode
+            dense_q = "bf16" if weights.lower() in ("nvfp4_bf16", "gguf_nvfp4_bf16", "bf16") else "fp8_row"
 
             from radan_engine.qwen4_decode import Qwen4MoeDecoder
 
@@ -508,7 +667,7 @@ class ServingRuntime:
                         kv_mode=eff_kv,
                         vram_guard=guard,
                         load_mtp=False,
-                        dense_quant="fp8_row",
+                        dense_quant=dense_q,
                     )
                 else:
                     dec = Qwen4MoeDecoder.from_nvfp4(
@@ -518,6 +677,7 @@ class ServingRuntime:
                         kv_mode=eff_kv,
                         vram_guard=guard,
                         load_mtp=False,
+                        dense_quant=dense_q,
                     )
 
                 fallback_tok = Path(r"G:\models\RadixArk\Qwen4-35B-A3B-NVFP4\tokenizer-compat")
@@ -552,40 +712,53 @@ class ServingRuntime:
                         kv_mode=eff_kv,
                     )
 
+            stale = False
             with self._lock:
-                self._batched_dec = dec
-                self._batched_eng = batched
-                self._tokenizer = tok
-                self._eos_ids = _collect_eos_ids(tok)
-                self.model_path = resolved_path
-                self.model_id = self._friendly_id(resolved_path, model_spec)
-                self.family = family
-                self.kv_mode = eff_kv
-                self.max_context = max(2048, int(max_context))
-                self.vram_ceiling_gb = float(vram_ceiling_gb)
-                self.tri_budget = int(tri_budget)
-                self.batch_size = int(batch_size)
-                self._init_slots_and_worker_locked()
-                self.load_elapsed_s = round(time.perf_counter() - t0, 2)
-                self.state = "ready"
+                if my_gen != self._load_gen:
+                    stale = True
+                else:
+                    self._batched_dec = dec
+                    self._batched_eng = batched
+                    self._tokenizer = tok
+                    self._eos_ids = _collect_eos_ids(tok)
+                    self.model_path = resolved_path
+                    self.model_id = self._friendly_id(resolved_path, model_spec)
+                    self.family = family
+                    self.kv_mode = eff_kv
+                    self.max_context = max(2048, int(max_context))
+                    self.vram_ceiling_gb = float(vram_ceiling_gb)
+                    self.tri_budget = int(tri_budget)
+                    self.batch_size = int(batch_size)
+                    self._init_slots_and_worker_locked()
+                    self.load_elapsed_s = round(time.perf_counter() - t0, 2)
+                    self.state = "ready"
+            if stale:
+                _release_loaded_objects(batched, dec)
             return self.status()
 
         except Exception as exc:
             with self._lock:
-                self.state = "error"
-                self.error_msg = str(exc)
+                if my_gen == self._load_gen:
+                    self.state = "error"
+                    self.error_msg = str(exc)
             raise
 
     def load_model_async(self, **kwargs) -> bool:
         with self._lock:
             if self.state == "loading":
                 return False
+            self._load_gen += 1
+            my_gen = self._load_gen
             self.state = "loading"
             self.error_msg = None
+            if "model_spec" in kwargs:
+                self.model_id = str(kwargs["model_spec"])
+            if "mode" in kwargs:
+                self.mode = str(kwargs["mode"])
 
         def _bg():
             try:
-                self.load_model(**kwargs)
+                self.load_model(_expected_gen=my_gen, **kwargs)
             except Exception:
                 pass
 
@@ -812,6 +985,17 @@ class ServingRuntime:
                 "max_context": self.max_context,
                 "batch_size": self.batch_size,
                 "tri_budget": self.tri_budget,
+                "levers": {
+                    "draft": self.draft,
+                    "weights": self.weights,
+                    "k": self.k,
+                    "draft_window": self.draft_window,
+                    "cuda_graphs": self.cuda_graphs,
+                    "warmup": self.warmup,
+                    "prefix_cache": self.prefix_cache,
+                    "prompt_lookup": self.prompt_lookup,
+                    "adaptive_k": self.adaptive_k,
+                },
                 "load_elapsed_s": self.load_elapsed_s,
                 "gpu_name": gpu_name,
                 "vram": vram,
@@ -834,6 +1018,11 @@ class ServingRuntime:
 
     # ---- single-stream worker --------------------------------------------------------------------
     def _single_worker_loop(self):
+        ctx = torch.inference_mode() if torch is not None else contextlib.nullcontext()
+        with ctx:
+            self._single_worker_body()
+
+    def _single_worker_body(self):
         eng = self._engine
         tok = self._tokenizer
         while not self._worker_stop.is_set():
@@ -924,6 +1113,10 @@ class ServingRuntime:
                 raw_q.put(None)
                 detok_thread.join()
                 req.accept_rate = None if gen.accept_rate is None else round(_finite(gen.accept_rate, 0.0), 4)
+                if isinstance(gen.info, dict):
+                    req.prefix_hit_tokens = int(gen.info.get("prefix_hit_tokens", 0) or 0)
+                    req.lookup_drafted = int(gen.info.get("lookup_drafted", 0) or 0)
+                    req.lookup_accepted = int(gen.info.get("lookup_accepted", 0) or 0)
                 if req.completion_tokens == 0 and gen.tokens:
                     req.completion_tokens = len(gen.tokens)
                 dec_ms = _finite(gen.info.get("decode_ms", 0.0), 0.0) if isinstance(gen.info, dict) else 0.0
@@ -997,7 +1190,10 @@ class ServingRuntime:
             req.done_event.set()
         slot_reqs[b] = None
         slot_decs[b] = None
-        _reset_idle_slot(batched_eng, b)
+        try:
+            _reset_idle_slot(batched_eng, b)
+        except Exception:
+            pass
         with self._lock:
             if b < len(self._slot_states):
                 self._slot_states[b] = "idle"
@@ -1006,6 +1202,11 @@ class ServingRuntime:
                 self._slot_gen_view[b] = 0
 
     def _batched_worker_loop(self):
+        ctx = torch.inference_mode() if torch is not None else contextlib.nullcontext()
+        with ctx:
+            self._batched_worker_body()
+
+    def _batched_worker_body(self):
         eng = self._batched_eng
         B = self.batch_size
         tok = self._tokenizer
@@ -1110,7 +1311,7 @@ class ServingRuntime:
 
             t_s0 = time.perf_counter()
             try:
-                next_toks = eng.step(slot_tok, slot_pos, use_cuda_graph=True)
+                next_toks = eng.step(slot_tok, slot_pos, use_cuda_graph=self.cuda_graphs)
             except Exception as exc:
                 for b in active_slots:
                     r = slot_reqs[b]
@@ -1337,6 +1538,13 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
         if not self._check_auth(path):
             return
 
+        # Always drain any Content-Length body before handling so HTTP/1.1 keep-alive never desyncs.
+        try:
+            body = self._read_json_body()
+        except Exception as exc:
+            self._send_error_json(400, f"Invalid JSON body: {exc}")
+            return
+
         if path.startswith("/api/cancel/"):
             rid = path[len("/api/cancel/") :].strip("/")
             ok = self.runtime.cancel(rid)
@@ -1346,12 +1554,6 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/models/unload":
             self.runtime.unload_model()
             self._send_json(200, self.runtime.status())
-            return
-
-        try:
-            body = self._read_json_body()
-        except Exception as exc:
-            self._send_error_json(400, f"Invalid JSON body: {exc}")
             return
 
         if path == "/api/models/load":
@@ -1368,6 +1570,13 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
                 "max_context": int(body.get("max_context", 32768)),
                 "draft": str(body.get("draft", "auto")),
                 "weights": str(body.get("weights", "auto")),
+                "k": int(body["k"]) if body.get("k") is not None else None,
+                "draft_window": int(body["draft_window"]) if body.get("draft_window") is not None else None,
+                "cuda_graphs": bool(body.get("cuda_graphs", True)),
+                "warmup": bool(body.get("warmup", True)),
+                "prefix_cache": bool(body.get("prefix_cache", True)),
+                "prompt_lookup": bool(body.get("prompt_lookup", True)),
+                "adaptive_k": bool(body.get("adaptive_k", True)),
                 "vram_ceiling_gb": float(body.get("vram_ceiling_gb", 30.0)),
                 "calib_path": body.get("calib_path"),
                 "assistant_path": body.get("assistant_path"),
@@ -1382,7 +1591,14 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
                     self._send_error_json(500, str(exc), "load_error")
             else:
                 started = self.runtime.load_model_async(**kwargs)
-                self._send_json(202 if started else 409, self.runtime.status())
+                if started:
+                    self._send_json(202, self.runtime.status())
+                else:
+                    self._send_error_json(
+                        409,
+                        f"Already loading {self.runtime.model_id or 'a model'}. Wait for it to finish or click Cancel Load first.",
+                        "conflict",
+                    )
             return
 
         if path == "/api/plan":
@@ -1520,6 +1736,9 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
                 "decode_s": _finite(req.decode_s),
                 "tokens_per_s": _finite(req.tokens_per_s),
                 "accept_rate": None if req.accept_rate is None else _finite(req.accept_rate),
+                "prefix_hit_tokens": req.prefix_hit_tokens,
+                "lookup_drafted": req.lookup_drafted,
+                "lookup_accepted": req.lookup_accepted,
                 "slot": req.slot_id,
                 "prompt_tokens": req.prompt_tokens,
                 "completion_tokens": req.completion_tokens,
@@ -1645,6 +1864,9 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
                         "decode_s": _finite(req.decode_s),
                         "tokens_per_s": _finite(req.tokens_per_s),
                         "accept_rate": None if req.accept_rate is None else _finite(req.accept_rate),
+                        "prefix_hit_tokens": req.prefix_hit_tokens,
+                        "lookup_drafted": req.lookup_drafted,
+                        "lookup_accepted": req.lookup_accepted,
                         "slot": req.slot_id,
                         "prompt_tokens": req.prompt_tokens,
                         "completion_tokens": req.completion_tokens,

@@ -435,4 +435,130 @@ def test_mtp_spec_runner_zero_mismatches():
     assert res_step["tokens"] == plain_toks, f"Step-graph mismatch:\n  step={res_step['tokens']}\n  plain={plain_toks}"
 
 
+def test_prefix_cache_and_prompt_lookup_zero_mismatch():
+    torch.manual_seed(19)
+    dec = _make_tiny_qwen4_decoder(max_len=96, idx_budget=16)
+    dev, dtype = dec.dev, dec.dtype
+    raw_mtp = {
+        "pre_fc_norm_embedding.weight": torch.zeros((dec.d,), device=dev, dtype=dtype),
+        "pre_fc_norm_hidden.weight": torch.zeros((dec.hc_dim,), device=dev, dtype=dtype),
+        "fc_embedding.weight": torch.randn((dec.d, dec.d), device=dev, dtype=dtype) * 0.05,
+        "fc_hidden.weight": torch.randn((dec.d, dec.d), device=dev, dtype=dtype) * 0.05,
+        "hyper_connection_mixer.hc_norm.weight": torch.zeros((dec.hc_dim,), device=dev, dtype=dtype),
+        "hyper_connection_mixer.input_mix_weight_down.weight": torch.randn((dec.hc_lr, dec.hc_dim), device=dev, dtype=dtype) * 0.05,
+        "hyper_connection_mixer.input_mix_weight_up.weight": torch.randn((dec.hc_dim, dec.hc_lr), device=dev, dtype=dtype) * 0.05,
+        "layers.0.attn_hyper_connection.hc_norm.weight": torch.zeros((dec.hc_dim,), device=dev, dtype=dtype),
+        "layers.0.attn_hyper_connection.input_mix_weight_down.weight": torch.randn((dec.hc_lr, dec.hc_dim), device=dev, dtype=dtype) * 0.05,
+        "layers.0.attn_hyper_connection.block_inject_weight.weight": torch.randn((dec.hc, dec.hc_dim), device=dev, dtype=dtype) * 0.05,
+        "layers.0.attn_hyper_connection.input_mix_weight_up.weight": torch.randn((dec.hc_dim, dec.hc_lr), device=dev, dtype=dtype) * 0.05,
+        "layers.0.mlp_hyper_connection.hc_norm.weight": torch.zeros((dec.hc_dim,), device=dev, dtype=dtype),
+        "layers.0.mlp_hyper_connection.input_mix_weight_down.weight": torch.randn((dec.hc_lr, dec.hc_dim), device=dev, dtype=dtype) * 0.05,
+        "layers.0.mlp_hyper_connection.block_inject_weight.weight": torch.randn((dec.hc, dec.hc_dim), device=dev, dtype=dtype) * 0.05,
+        "layers.0.mlp_hyper_connection.input_mix_weight_up.weight": torch.randn((dec.hc_dim, dec.hc_lr), device=dev, dtype=dtype) * 0.05,
+        "layers.0.self_attn.q_proj.weight": torch.randn((2 * dec.nh * dec.hd, dec.d), device=dev, dtype=dtype) * 0.05,
+        "layers.0.self_attn.k_proj.weight": torch.randn((dec.nkv * dec.hd, dec.d), device=dev, dtype=dtype) * 0.05,
+        "layers.0.self_attn.v_proj.weight": torch.randn((dec.nkv * dec.hd, dec.d), device=dev, dtype=dtype) * 0.05,
+        "layers.0.self_attn.indexer.index_qk_proj.weight": torch.randn(((dec.idx_nh + dec.idx_nkv) * dec.idx_hd, dec.d), device=dev, dtype=dtype) * 0.05,
+        "layers.0.self_attn.o_proj.weight": torch.randn((dec.d, dec.nh * dec.hd), device=dev, dtype=dtype) * 0.05,
+        "layers.0.self_attn.q_norm.weight": torch.zeros((dec.hd,), device=dev, dtype=dtype),
+        "layers.0.self_attn.k_norm.weight": torch.zeros((dec.hd,), device=dev, dtype=dtype),
+        "layers.0.self_attn.indexer.q_layernorm.weight": torch.zeros((dec.idx_hd,), device=dev, dtype=dtype),
+        "layers.0.self_attn.indexer.k_layernorm.weight": torch.zeros((dec.idx_hd,), device=dev, dtype=dtype),
+        "layers.0.mlp.gate.weight": torch.randn((dec.moe_e, dec.d), device=dev, dtype=dtype) * 0.1,
+        "layers.0.mlp.shared_expert.gate_proj.weight": torch.randn((dec.moe_i, dec.d), device=dev, dtype=dtype) * 0.05,
+        "layers.0.mlp.shared_expert.up_proj.weight": torch.randn((dec.moe_i, dec.d), device=dev, dtype=dtype) * 0.05,
+        "layers.0.mlp.shared_expert_gate.weight": torch.randn((1, dec.d), device=dev, dtype=dtype) * 0.05,
+        "layers.0.mlp.shared_expert.down_proj.weight": torch.randn((dec.d, dec.moe_i), device=dev, dtype=dtype) * 0.05,
+        "layers.0.mlp.experts.gate_up_proj": torch.randn((dec.moe_e, 2 * dec.moe_i, dec.d), device=dev, dtype=dtype) * 0.05,
+        "layers.0.mlp.experts.down_proj": torch.randn((dec.moe_e, dec.d, dec.moe_i), device=dev, dtype=dtype) * 0.05,
+    }
+    mtp = Qwen4MTPHead(dec, raw_mtp)
+    runner = Qwen4MTPSpecRunner(dec, mtp, k_max=3)
+
+    # Non-multiple of idx_cr (13) transitioning into sparse QSA (>16)
+    p_base = torch.randint(0, 90, (13,), device=dev, dtype=torch.long)
+    p_ext = torch.cat([p_base, torch.randint(0, 90, (9,), device=dev, dtype=torch.long)])  # len=22
+
+    ref_base = runner.generate(p_base, max_new_tokens=16, k=3, adaptive=True, chunk=8, prefix_cache=False, prompt_lookup=False)
+    # Cold unsplit baseline logits for numerical cosine similarity check
+    runner.prefill_long(p_ext, chunk=512)
+    cold_logits = runner._last_prefill_logits.clone()
+    cold_rec = dec.rec_state.clone()
+    # Clean same-split reference (0..13 then 13..22) for exact bit-identical restore/overwrite verification
+    _, hc_mid = runner.prefill_long(p_base, chunk=8)
+    f_split, hc_split = runner.prefill_long(p_ext, chunk=8, start=13, prev_last_hc=hc_mid)
+    ref_ext_split = runner.generate_from_prefill(f_split, hc_split, int(p_ext.shape[0]), max_new_tokens=16, k=3, adaptive=True)
+
+    # 1. Populate cache on p_base -> 0 prefix hit, exact output
+    r1 = runner.generate(p_base, max_new_tokens=16, k=3, adaptive=True, chunk=8, prefix_cache=True, prompt_lookup=True)
+    assert r1["prefix_hit_tokens"] == 0
+    assert r1["tokens"] == ref_base["tokens"]
+
+    # 2. Exact repeat -> full 13-token prefix cache hit
+    r2 = runner.generate(p_base, max_new_tokens=16, k=3, adaptive=True, chunk=8, prefix_cache=True, prompt_lookup=True)
+    assert r2["prefix_hit_tokens"] == 13
+    assert r2["tokens"] == ref_base["tokens"]
+
+    # 3. Continuation extending past p_base (after r1/r2 overwrote >=13) -> matches same-split bit-identically + >0.999 cos vs unsplit
+    r3 = runner.generate(p_ext, max_new_tokens=16, k=3, adaptive=True, chunk=8, prefix_cache=True, prompt_lookup=True)
+    assert r3["prefix_hit_tokens"] == 13
+    assert r3["tokens"] == ref_ext_split["tokens"]
+    assert F.cosine_similarity(runner._last_prefill_logits.float(), cold_logits.float(), dim=-1).item() > 0.999
+    assert cold_rec.shape == dec.rec_state.shape
+
+    # 4. Target-only runner (mtp=None) with prefix_cache + prompt_lookup matches k=0 exact parity
+    _, hc_mid0 = runner.prefill_long(p_base, chunk=8)
+    f_sp0, hc_sp0 = runner.prefill_long(p_ext, chunk=8, start=13, prev_last_hc=hc_mid0)
+    ref_ext_k0_split = runner.generate_from_prefill(f_sp0, hc_sp0, int(p_ext.shape[0]), max_new_tokens=16, k=0, adaptive=False)
+    runner_no_mtp = Qwen4MTPSpecRunner(dec, None, k_max=3)
+    r_nomtp_base = runner_no_mtp.generate(p_base, max_new_tokens=16, k=0, adaptive=False, chunk=8, prefix_cache=True, prompt_lookup=True)
+    assert r_nomtp_base["tokens"] == ref_base["tokens"]
+    r_nomtp = runner_no_mtp.generate(p_ext, max_new_tokens=16, k=0, adaptive=False, chunk=8, prefix_cache=True, prompt_lookup=True)
+    assert r_nomtp["prefix_hit_tokens"] == 13
+    assert r_nomtp["tokens"] == ref_ext_k0_split["tokens"]
+
+    # 5. Explicitly trigger Prompt N-Gram Lookup (>=3 tokens accepted) + mtp_backlog synchronization in sparse regime
+    t1, t2, t3 = ref_ext_k0_split["tokens"][1:4]
+    _, hc_mid1 = runner.prefill_long(p_base, chunk=8)
+    first_id, last_hc = runner.prefill_long(p_ext, chunk=8, start=13, prev_last_hc=hc_mid1)
+    assert first_id == ref_ext_k0_split["tokens"][0]
+    snap_dec = dec.snapshot()
+    snap_mtp = mtp.idx_state.snapshot()
+    synth_prompt_toks = [77, 78, first_id, t1, t2, t3] + p_ext.tolist()[6:-2] + [77, 78]
+
+    res_lkp = runner.generate_from_prefill(
+        first_id, last_hc, prompt_len=int(p_ext.shape[0]), max_new_tokens=16, k=3,
+        adaptive=True, use_cuda_graph=True, prompt_lookup=True, prompt_tokens=synth_prompt_toks,
+    )
+    assert res_lkp["lookup_accepted"] >= 3, res_lkp
+    assert res_lkp["tokens"][:9] == ref_ext_split["tokens"][:9]
+
+    dec.restore(snap_dec)
+    mtp.idx_state.restore(snap_mtp)
+    res_lkp_eg = runner.generate_from_prefill(
+        first_id, last_hc, prompt_len=int(p_ext.shape[0]), max_new_tokens=16, k=3,
+        adaptive=True, use_cuda_graph=False, prompt_lookup=True, prompt_tokens=synth_prompt_toks,
+    )
+    assert res_lkp["tokens"] == res_lkp_eg["tokens"], "Lookup + backlog flush + CUDA graph deviated from eager!"
+
+    dec.restore(snap_dec)
+    mtp.idx_state.restore(snap_mtp)
+    res_nomtp_lkp = runner_no_mtp.generate_from_prefill(
+        first_id, last_hc, prompt_len=int(p_ext.shape[0]), max_new_tokens=16, k=0,
+        adaptive=False, use_cuda_graph=True, prompt_lookup=True, prompt_tokens=synth_prompt_toks,
+    )
+    assert res_nomtp_lkp["lookup_accepted"] >= 3, res_nomtp_lkp
+    assert res_nomtp_lkp["tokens"][:15] == ref_ext_k0_split["tokens"][:15]
+
+    dec.restore(snap_dec)
+    mtp.idx_state.restore(snap_mtp)
+    res_nomtp_lkp_eg = runner_no_mtp.generate_from_prefill(
+        first_id, last_hc, prompt_len=int(p_ext.shape[0]), max_new_tokens=16, k=0,
+        adaptive=False, use_cuda_graph=False, prompt_lookup=True, prompt_tokens=synth_prompt_toks,
+    )
+    assert res_nomtp_lkp["tokens"] == res_nomtp_lkp_eg["tokens"], "Target-only Prompt N-Gram Lookup deviated from eager!"
+
+
+
+
 

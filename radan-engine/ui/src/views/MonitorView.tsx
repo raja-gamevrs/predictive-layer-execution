@@ -146,7 +146,7 @@ export function MonitorView({ apiKey, status, onRefreshStatus }: MonitorViewProp
 
         <Card padding={6} elevation="low">
           <VStack gap={4}>
-            <HStack justify="between" align="center">
+            <HStack justify="between" align="center" style={{ flexWrap: "wrap", gap: 8 }}>
               <HStack gap={2} align="center">
                 <Activity size={16} />
                 <Heading level={4}>Throughput Timeline</Heading>

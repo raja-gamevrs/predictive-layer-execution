@@ -1,0 +1,42 @@
+{
+  "model": "G:\\models\\RadixArk\\Qwen4-35B-A3B-NVFP4",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "kv_mode": "bf16",
+  "dense_quant": "nvfp4_fp8",
+  "levers": {
+    "cuda_graphs": true,
+    "warmup": true,
+    "warmup_tokens": 32,
+    "prefix_cache": true,
+    "prompt_lookup": true,
+    "adaptive_k": true,
+    "draft": "adaptive",
+    "k": 3
+  },
+  "vram_stats": {
+    "total_gb": 31.82,
+    "used_gb": 23.65,
+    "free_gb": 8.17,
+    "headroom_gb": 6.35
+  },
+  "turn_1": {
+    "tokens_per_s": 188.0,
+    "prefill_s": 0.1988,
+    "prefill_s_pre_m32_warmup": 17.655,
+    "completion_tokens": 234,
+    "accept_rate": 0.556,
+    "prefix_hit_tokens": 0,
+    "lookup_accepted": 16
+  },
+  "turn_2": {
+    "tokens_per_s": 242.2,
+    "tokens_per_s_pre_graphed_mtp_backlog": 15.9,
+    "prefill_s": 0.1728,
+    "completion_tokens": 274,
+    "accept_rate": 0.597,
+    "prompt_tokens": 311,
+    "prefix_hit_tokens": 275,
+    "prefix_hit_pct": 88.4,
+    "lookup_accepted": 91
+  }
+}

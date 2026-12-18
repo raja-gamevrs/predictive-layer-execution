@@ -123,6 +123,7 @@ def cmd_serve(
     mdir = _default_models_dir(models_dir)
     rt = ServingRuntime(models_dir=mdir, api_key=api_key)
 
+    lever_kwargs: dict = {}
     if profile:
         prof = rt.config_store.get_profile(profile)
         if prof is None:
@@ -137,6 +138,9 @@ def cmd_serve(
         draft = str(pc.get("draft", draft))
         weights = str(pc.get("weights", weights))
         vram_ceiling = float(pc.get("vram_ceiling_gb", vram_ceiling))
+        for lk in ("k", "draft_window", "cuda_graphs", "warmup", "prefix_cache", "prompt_lookup", "adaptive_k"):
+            if lk in pc and pc[lk] is not None:
+                lever_kwargs[lk] = pc[lk]
     elif goal and model:
         planned = rt.plan_model(model, goal=goal)
         pc = planned["config"]
@@ -148,6 +152,9 @@ def cmd_serve(
         draft = str(pc.get("draft", draft))
         weights = str(pc.get("weights", weights))
         vram_ceiling = float(pc.get("vram_ceiling_gb", vram_ceiling))
+        for lk in ("k", "draft_window", "cuda_graphs", "warmup", "prefix_cache", "prompt_lookup", "adaptive_k"):
+            if lk in pc and pc[lk] is not None:
+                lever_kwargs[lk] = pc[lk]
 
     if model:
         with console.status(f"[cyan]Loading {model} (mode={mode}, B={batch_size}, kv={kv_mode})...[/cyan]"):
@@ -162,6 +169,7 @@ def cmd_serve(
                 weights=weights,
                 vram_ceiling_gb=vram_ceiling,
                 calib_path=calib,
+                **lever_kwargs,
             )
 
     srv = RadanHTTPServer((host, port), rt)

@@ -10,13 +10,22 @@ exact computation.
 ## Outcome so far: the Radan engine
 
 The original PLE idea failed its pre-registered tests. Profiling the decode step instead led to exact
-speed-ups that became the **[Radan engine](radan-engine/)** (`radan_engine`), the inference engine for
-Radan, our open-source project for running agents locally. On one RTX 5090, with weights identical to
-llama.cpp's, it is 1.19–1.43× faster than llama.cpp on Qwen3-4B (8-bit), level to 1.17× on Gemma 4 12B
-(8-bit), and with Qwen3.8's own MTP draft 176 against llama.cpp's 158 tokens/s at 2k context, always with
-the model's own greedy output. The whole story, failures included, in plain language:
-[`docs/STORY.md`](docs/STORY.md). The research code imports the engine through the old `ple.*` module
-names, so install it first: `pip install -e radan-engine`.
+speed-ups that became the **[Radan engine](radan-engine/)** (`radan_engine`), our open-source local inference
+and multi-user serving engine with OpenAI/Anthropic APIs and the Meta Astryx **Radan Studio** web UI. On one
+RTX 5090 (32 GB), measured results include:
+
+- **Qwen4-35B-A3B (`NVFP4` + `FP8-row` dense + Adaptive MTP-3 + Prefix Cache + Prompt Lookup):** **188.0 tok/s**
+  on Turn 1 (`0.199s` prefill after `M=32` warmup) and **242.2 tok/s** on multi-turn Turn 2 (`0.173s` prefill,
+  88.4% prefix hit, 91 lookup accepted), peaking at **255.8 tok/s** on 2k prose (`bf16` KV), and **174.2 → 145.9 → 140.0 tok/s**
+  across 2k → 32k → 128k (`int8` KV, 0 violations).
+- **Multi-user serving (Qwen4-35B-A3B at 256K logical context):** **975.8 agg tok/s** at `b=64` with TriKV
+  (`int4`, budget 4096, max `b=72`), **655.0 agg tok/s** at `b=16` (`40.9 tok/s`/stream), and **581.0 agg tok/s**
+  (`int4`, `b=15`) / **517.6 agg tok/s** (`int8`, `b=8`) with lossless exact BoxedKV.
+- **Qwen3-4B / Gemma 4 12B / Qwen3.8-27B (matched weights vs llama.cpp):** 1.19–1.43× faster than llama.cpp on
+  Qwen3-4B (`Q8_0`: 280 → 67 tok/s), level to 1.17× on Gemma 4 12B (`Q8_0`: 96 → 80 tok/s), and 176 vs 158 tok/s on
+  Qwen3.8-27B INT4 with MTP at 2k context, always with greedy output parity.
+
+The whole story, failures included, in plain language: [`docs/STORY.md`](docs/STORY.md). See [`radan-engine/README.md`](radan-engine/README.md) for the full benchmark tables. The research code imports the engine through the old `ple.*` module names, so install it first: `pip install -e radan-engine`.
 
 ## Idea
 

@@ -193,6 +193,11 @@ class Engine:
         vram_guard: VRAMGuard | None = None,
         kv_mode: str = "bf16",
         draft_window: int | None = None,
+        cuda_graphs: bool = True,
+        warmup: bool = True,
+        prefix_cache: bool = True,
+        prompt_lookup: bool = True,
+        adaptive_k: bool = True,
     ):
         self.model, self.tokenizer, self.dec = model, tokenizer, dec
         self.family, self.path, self.weights, self.draft, self.k = family, path, weights, draft, k
@@ -200,10 +205,30 @@ class Engine:
         self.vram_guard = vram_guard or VRAMGuard()
         self.kv_mode = kv_mode
         self.draft_window = draft_window
+        self.cuda_graphs = bool(cuda_graphs)
+        self.warmup = bool(warmup)
+        self.prefix_cache = bool(prefix_cache)
+        self.prompt_lookup = bool(prompt_lookup)
+        self.adaptive_k = bool(adaptive_k)
         self._mtp = None
         self._assistant = None
         self._dspark = None
         self._dspark_drafter = None
+        self._qwen4_runner = None
+
+    def active_levers(self) -> dict:
+        return {
+            "weights": self.weights,
+            "draft": self.draft,
+            "k": self.k,
+            "kv_mode": self.kv_mode,
+            "draft_window": self.draft_window,
+            "cuda_graphs": self.cuda_graphs,
+            "warmup": self.warmup,
+            "prefix_cache": self.prefix_cache,
+            "prompt_lookup": self.prompt_lookup,
+            "adaptive_k": self.adaptive_k,
+        }
 
     # ---- loading ---------------------------------------------------------------------------------
     @classmethod
@@ -221,10 +246,15 @@ class Engine:
         tokenizer_path: str | None = None,
         assistant_path: str | None = None,
         draft_window: int | None = None,
+        cuda_graphs: bool = True,
+        warmup: bool = True,
+        prefix_cache: bool = True,
+        prompt_lookup: bool = True,
+        adaptive_k: bool = True,
     ) -> "Engine":
-        """Load any supported model family with VRAMGuard protection and Basalt defaults.
+        """Load any supported model family with VRAMGuard protection and Basalt/Strata speed levers.
 
-        weights: "auto" | "q8" | "native"
+        weights: "auto" | "q8" | "native" | "nvfp4_fp8" | "nvfp4_bf16"
         draft: "auto" | "adaptive" | "none" | "int4" | "mtp" | "assistant" | "dspark" | "tree"
         kv_mode: "auto" | "bf16" | "int8" | "int4"
         """
@@ -256,7 +286,7 @@ class Engine:
                 k = 3 if (max_context >= 65536 and draft != "none") else (4 if draft != "none" else 0)
             with torch.inference_mode():
                 dec = Qwen35Decoder.from_gguf(path, max_len=max_context, device=device, kv_mode=eff_kv, vram_guard=guard)
-                dec.compile_step(True)
+                dec.compile_step(bool(cuda_graphs))
                 if draft in ("adaptive", "mtp", "tree"):
                     if not has_mtp:
                         raise ValueError("Bonsai GGUF has no MTP layer (qwen35.nextn_predict_layers == 0)")
@@ -278,7 +308,7 @@ class Engine:
                 k = 4 if draft in ("adaptive", "assistant") else (7 if draft == "tree" else 0)
             with torch.inference_mode():
                 dec = Gemma4MoEDecoder.from_gguf(path, max_len=max_context, kv_mode=eff_kv, device=device, vram_guard=guard)
-                dec.compile_step(True)
+                dec.compile_step(bool(cuda_graphs))
                 if draft in ("adaptive", "assistant", "tree"):
                     if not assistant_path:
                         raise ValueError("Gemma 4 MoE speculative drafting requires assistant_path=...")
@@ -321,10 +351,14 @@ class Engine:
         elif family == "qwen4_moe" and (p.is_file() or p.suffix.lower() == ".gguf"):
             from radan_engine.qwen4_decode import Qwen4MoeDecoder
 
-            if weights in ("auto", "native", "nvfp4", "fp8_row"):
+            if weights in ("auto", "native", "nvfp4", "fp8_row", "nvfp4_fp8"):
+                dense_q = "fp8_row"
                 weights = "gguf_nvfp4_fp8"
+            elif weights in ("nvfp4_bf16", "bf16"):
+                dense_q = "bf16"
+                weights = "gguf_nvfp4_bf16"
             else:
-                raise ValueError(f"Qwen4-35B-A3B GGUF runs NVFP4 experts + FP8/Q8 dense (got weights={weights!r})")
+                raise ValueError(f"Qwen4-35B-A3B GGUF runs NVFP4 experts + FP8/BF16 dense (got weights={weights!r})")
             has_mtp = int(cfg.get("qwen4exp.nextn_predict_layers", 0)) > 0
             if draft == "auto":
                 draft = "adaptive" if has_mtp else "none"
@@ -333,9 +367,9 @@ class Engine:
             with torch.inference_mode():
                 dec = Qwen4MoeDecoder.from_gguf(
                     path, max_len=max_context, device=device, kv_mode=eff_kv,
-                    vram_guard=guard, load_mtp=(draft != "none" and has_mtp), dense_quant="fp8_row",
+                    vram_guard=guard, load_mtp=(draft != "none" and has_mtp), dense_quant=dense_q,
                 )
-                dec.compile_step(True)
+                dec.compile_step(bool(cuda_graphs))
                 mtp_obj = dec._mtp_head
             fallback_tok = Path(r"G:\models\RadixArk\Qwen4-35B-A3B-NVFP4\tokenizer-compat")
             tokenizer = _resolve_tokenizer(path, tokenizer_path)
@@ -345,12 +379,12 @@ class Engine:
         elif family == "qwen4_moe":
             from radan_engine.qwen4_decode import Qwen4MoeDecoder
 
-            if weights in ("auto", "native", "nvfp4", "fp8_row"):
+            if weights in ("auto", "native", "nvfp4", "fp8_row", "nvfp4_fp8"):
                 dense_q = "fp8_row"
                 weights = "nvfp4_fp8"
-            elif weights == "nvfp4_bf16":
+            elif weights in ("nvfp4_bf16", "bf16"):
                 dense_q = "bf16"
-                weights = "nvfp4"
+                weights = "nvfp4_bf16"
             else:
                 raise ValueError(f"Qwen4-35B-A3B runs native ModelOpt NVFP4 weights (got weights={weights!r})")
             tc = cfg.get("text_config", cfg)
@@ -364,7 +398,7 @@ class Engine:
                     path, max_len=max_context, device=device, kv_mode=eff_kv,
                     vram_guard=guard, load_mtp=(draft != "none" and has_mtp), dense_quant=dense_q,
                 )
-                dec.compile_step(True)
+                dec.compile_step(bool(cuda_graphs))
                 mtp_obj = dec._mtp_head
             tok_dir = p / "tokenizer-compat"
             tokenizer = _resolve_tokenizer(tok_dir if tok_dir.is_dir() else path, tokenizer_path)
@@ -384,7 +418,7 @@ class Engine:
                 k = 4 if draft != "none" else 0
             with torch.inference_mode():
                 dec = Qwen35Decoder.from_nvfp4(path, max_len=max_context, device=device, kv_mode=eff_kv, vram_guard=guard)
-                dec.compile_step(True)
+                dec.compile_step(bool(cuda_graphs))
                 if draft in ("adaptive", "mtp", "tree") and has_mtp:
                     from radan_engine.mtp_spec import MTPLayer
 
@@ -403,7 +437,7 @@ class Engine:
                 k = 4 if draft != "none" else 0
             with torch.inference_mode():
                 dec = Qwen35Decoder.from_gguf(path, max_len=max_context, device=device, kv_mode=eff_kv, vram_guard=guard)
-                dec.compile_step(True)
+                dec.compile_step(bool(cuda_graphs))
                 if draft in ("adaptive", "mtp", "tree") and has_mtp:
                     from radan_engine.mtp_spec import MTPLayer
 
@@ -450,7 +484,7 @@ class Engine:
                         raise ValueError("Qwen3.5 / 3.8: the engine runs the checkpoint's own INT4 weights (weights='native')")
                     if eff_kv != "bf16":
                         dec.set_kv(eff_kv)
-                dec.compile_step(True)
+                dec.compile_step(bool(cuda_graphs))
             tc = cfg.get("text_config", cfg)
             native = tc.get("max_position_embeddings") if family == "qwen3" else None
             if family == "qwen35" and draft in ("adaptive", "mtp", "tree"):
@@ -462,26 +496,31 @@ class Engine:
         eng = cls(
             model, tokenizer, dec, family, path, weights, draft, k, native,
             vram_guard=guard, kv_mode=eff_kv, draft_window=draft_window,
+            cuda_graphs=cuda_graphs, warmup=warmup,
+            prefix_cache=prefix_cache, prompt_lookup=prompt_lookup, adaptive_k=adaptive_k,
         )
         eng._mtp = mtp_obj
         eng._assistant = asst_obj
         eng._dspark = dspark_runner
         eng._dspark_drafter = dspark_drafter
-        if family == "qwen4_moe" and mtp_obj is not None and dec.dev.type == "cuda" and max_context >= 64:
+        if family == "qwen4_moe" and dec.dev.type == "cuda" and max_context >= 64 and (mtp_obj is not None or prefix_cache or prompt_lookup or cuda_graphs):
             from radan_engine.qwen4_decode import Qwen4MTPSpecRunner
 
+            k_cap = max(3 if prompt_lookup else 1, k or 0)
             with torch.inference_mode():
-                runner = Qwen4MTPSpecRunner(dec, mtp_obj, k_max=max(1, k or 3))
+                runner = Qwen4MTPSpecRunner(dec, mtp_obj, k_max=k_cap)
                 eng._qwen4_runner = runner
-                runner.prefill_long(torch.zeros((16,), dtype=torch.long, device=dec.dev), chunk=16)
-                runner.warmup_graphs(p0=16, k=max(1, k or 3))
-                dec.conv_state.zero_()
-                dec.rec_state.zero_()
-                dec.ple_conv_state.zero_()
-                dec.ple_token_hist.fill_(dec.ple_eos_id)
-                dec.idx_state.zero_()
-                mtp_obj.idx_state.zero_()
-                torch.cuda.synchronize()
+                if warmup and cuda_graphs:
+                    runner.prefill_long(torch.zeros((32,), dtype=torch.long, device=dec.dev), chunk=32)
+                    runner.warmup_graphs(p0=32, k=k_cap)
+                    dec.conv_state.zero_()
+                    dec.rec_state.zero_()
+                    dec.ple_conv_state.zero_()
+                    dec.ple_token_hist.fill_(dec.ple_eos_id)
+                    dec.idx_state.zero_()
+                    if mtp_obj is not None:
+                        mtp_obj.idx_state.zero_()
+                    torch.cuda.synchronize()
         guard.assert_no_spill("engine_load")
         return eng
 
@@ -635,13 +674,16 @@ class Engine:
 
         prefill_s = 0.0
         streamed_live = False
+        prefix_hit_tokens = 0
+        lookup_drafted = 0
+        lookup_accepted = 0
         if self.family == "inkling2" and use in ("adaptive", "dspark") and self._dspark is not None:
             if self._dspark_drafter is not None and self._dspark_drafter.draft_window != sparse_win:
                 self._dspark_drafter.set_max_len(self.dec.max_len, draft_window=sparse_win)
                 self._dspark.clear_graphs()
             res = self._dspark.spec_decode_exact(
-                ids, max_new=n, n_draft=self.k or 7, use_cuda_graph=True, prefill_chunk=min(chunk, 512),
-                stop_tokens=eos_set or None, adaptive=(use == "adaptive"), probe_every=32, min_round_tokens=2.1,
+                ids, max_new=n, n_draft=self.k or 7, use_cuda_graph=self.cuda_graphs, prefill_chunk=min(chunk, 512),
+                stop_tokens=eos_set or None, adaptive=(use == "adaptive" and self.adaptive_k), probe_every=32, min_round_tokens=2.1,
                 on_tokens=on_tokens, stop_event=stop_event,
             )
             streamed_live = on_tokens is not None
@@ -651,18 +693,25 @@ class Engine:
             made = max(0, len(toks) - 1)
             tps = float(res["tokens_per_s"])
             acc = float(res["accept_rate"])
-        elif self.family == "qwen4_moe" and self._mtp is not None and use in ("adaptive", "mtp"):
+        elif self.family == "qwen4_moe" and self.dec.dev.type == "cuda":
             from radan_engine.qwen4_decode import Qwen4MTPSpecRunner
 
+            mtp_active = self._mtp if use in ("adaptive", "mtp") else None
+            eff_k = (0 if use == "none" else (self.k if self.k is not None else 3))
+            k_cap = max(3 if self.prompt_lookup else 1, eff_k)
             runner = getattr(self, "_qwen4_runner", None)
-            if runner is None:
-                runner = Qwen4MTPSpecRunner(self.dec, self._mtp, k_max=max(1, self.k or 3))
+            if runner is None or runner.mtp is not mtp_active or runner.k_max < k_cap:
+                runner = Qwen4MTPSpecRunner(self.dec, mtp_active, k_max=k_cap)
                 self._qwen4_runner = runner
-            else:
+            elif self._mtp is not None:
                 self._mtp.ensure_len()
             res = runner.generate(
-                ids, max_new_tokens=n, k=max(1, self.k or 3), adaptive=(use == "adaptive"),
+                ids, max_new_tokens=n, k=eff_k,
+                adaptive=(use == "adaptive" and self.adaptive_k),
                 chunk=min(chunk, 512), stop_tokens=eos_set or None,
+                use_cuda_graph=self.cuda_graphs,
+                prefix_cache=self.prefix_cache,
+                prompt_lookup=self.prompt_lookup,
                 on_tokens=on_tokens, stop_event=stop_event,
             )
             streamed_live = on_tokens is not None
@@ -671,13 +720,16 @@ class Engine:
             ms = float(res["decode_s"]) * 1000.0
             made = max(0, len(toks) - 1)
             tps = float(res["tokens_per_s"])
-            acc = float(res["accept_rate"])
+            acc = float(res["accept_rate"]) if (eff_k > 0 or int(res.get("lookup_drafted", 0)) > 0) else None
+            prefix_hit_tokens = int(res.get("prefix_hit_tokens", 0))
+            lookup_drafted = int(res.get("lookup_drafted", 0))
+            lookup_accepted = int(res.get("lookup_accepted", 0))
         elif self.family in ("bonsai25", "qwen35") and self._mtp is not None and use in ("adaptive", "mtp", "tree"):
             if sparse_win > 0:
                 self._mtp.set_window(draft_window=sparse_win, draft_sink=64, kv_mode="int8")
             elif self._mtp.kv is not None:
                 self._mtp.set_window(draft_window=0)
-            if use == "adaptive":
+            if use == "adaptive" and self.adaptive_k:
                 toks, ms, made, acc, prefill_s = self._gen_mtp_adaptive(ids, n, chunk, on_tokens=on_tokens, stop_event=stop_event, eos_set=eos_set)
                 streamed_live = on_tokens is not None
             elif use == "tree":
@@ -692,7 +744,7 @@ class Engine:
             if use == "tree":
                 toks, ms, made, acc, prefill_s = self._gen_assistant_tree(ids, n, chunk, sink_arg, win_arg)
             else:
-                toks, ms, made, acc, prefill_s = self._gen_assistant(ids, n, chunk, sink_arg, win_arg, adaptive=(use == "adaptive"), on_tokens=on_tokens, stop_event=stop_event, eos_set=eos_set)
+                toks, ms, made, acc, prefill_s = self._gen_assistant(ids, n, chunk, sink_arg, win_arg, adaptive=(use == "adaptive" and self.adaptive_k), on_tokens=on_tokens, stop_event=stop_event, eos_set=eos_set)
                 streamed_live = on_tokens is not None
             tps = 1000.0 * made / ms if ms > 0 else float("nan")
         elif use == "int4":
@@ -722,6 +774,14 @@ class Engine:
             "draft_mode": use,
             "k": self.k if use != "none" else 0,
             "sparse_draft_window": sparse_win if use != "none" else 0,
+            "cuda_graphs": self.cuda_graphs,
+            "warmup": self.warmup,
+            "prefix_cache": self.prefix_cache,
+            "prompt_lookup": self.prompt_lookup,
+            "adaptive_k": self.adaptive_k,
+            "prefix_hit_tokens": prefix_hit_tokens,
+            "lookup_drafted": lookup_drafted,
+            "lookup_accepted": lookup_accepted,
             "prefill_s": round(prefill_s, 4),
             "decode_ms": round(ms, 3),
             "vram_used_gb": round(vs["used_gb"], 3),
@@ -765,6 +825,37 @@ class Engine:
             if on_tokens is not None and n == 1:
                 on_tokens([first])
             return ([first] if n == 1 else []), 0.0, 0, None, prefill_s
+        if not self.cuda_graphs and self.family != "inkling2" and hasattr(d, "forward"):
+            if on_tokens is not None:
+                on_tokens([first])
+            if (eos_set and first in eos_set) or (stop_event is not None and stop_event.is_set()):
+                return [first], 0.0, 0, None, prefill_s
+            toks = [first]
+            cur = first
+            pos_val = int(ids.shape[0])
+            mask = torch.full((1, 1, 1, d.max_len), float("-inf"), device=d.dev, dtype=d.dtype)
+            mask[..., :pos_val] = 0.0
+            tok_buf = torch.empty((1,), device=d.dev, dtype=torch.long)
+            pos_buf = torch.empty((1,), device=d.dev, dtype=torch.long)
+            t_dec0 = time.perf_counter()
+            for _ in range(1, n):
+                if stop_event is not None and stop_event.is_set():
+                    break
+                tok_buf.fill_(cur)
+                pos_buf.fill_(pos_val)
+                mask[..., pos_val] = 0.0
+                lg = d.forward(tok_buf, pos_buf, mask)
+                cur = int(d.greedy(lg).view(-1)[0].item()) if hasattr(d, "greedy") else int(lg[-1].argmax().item())
+                toks.append(cur)
+                pos_val += 1
+                if on_tokens is not None:
+                    on_tokens([cur])
+                if eos_set and cur in eos_set:
+                    break
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            ms = (time.perf_counter() - t_dec0) * 1000.0
+            return toks, ms, max(0, len(toks) - 1), None, prefill_s
         snap = d.snapshot()
         rep, rst, buf = d.make_step(ids.shape[0], first)
         d.restore(snap)

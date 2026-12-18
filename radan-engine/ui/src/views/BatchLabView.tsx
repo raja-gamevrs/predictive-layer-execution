@@ -165,7 +165,7 @@ export function BatchLabView({ apiKey, status }: BatchLabViewProps) {
                 <VStack gap={3}>
                   <HStack justify="between" align="center" style={{ flexWrap: "wrap", gap: 8 }}>
                     <Text weight="semibold">Stream #{r.index + 1}</Text>
-                    <HStack gap={2}>
+                    <HStack gap={2} style={{ flexWrap: "wrap" }}>
                       <Badge variant={tps >= 40 ? "green" : "info"} label={`${tps.toFixed(1)} tok/s`} />
                       {r.telemetry.ttft_s !== undefined ? (
                         <Badge variant="neutral" label={`TTFT ${r.telemetry.ttft_s.toFixed(2)}s`} />

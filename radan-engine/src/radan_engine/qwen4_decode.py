@@ -2859,20 +2859,37 @@ class Qwen4MTPHead:
         return int(self._g_out_tok.item()), self._g_out_h
 
 
-class Qwen4MTPSpecRunner:
-    """Speculative decoder with Qwen4's built-in MTP head (fixed k or adaptive EMA hysteresis, CUDA-graphed verify)."""
+def _snap_to_cpu(obj):
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().clone()
+    if isinstance(obj, tuple):
+        return tuple(_snap_to_cpu(x) for x in obj)
+    if isinstance(obj, list):
+        return [_snap_to_cpu(x) for x in obj]
+    return obj
 
-    def __init__(self, dec: Qwen4MoeDecoder, mtp: Qwen4MTPHead, k_max: int = 4):
+
+class Qwen4MTPSpecRunner:
+    """Speculative decoder with Qwen4's built-in MTP head, Prompt N-Gram Lookup, and Prefix KV/Recurrent Cache."""
+
+    def __init__(self, dec: Qwen4MoeDecoder, mtp: Qwen4MTPHead | None = None, k_max: int = 4):
         self.dec = dec
         self.mtp = mtp
-        self.k_max = k_max
-        dec.enable_verify(k_max + 1)
+        self.k_max = max(1, int(k_max))
+        if dec.verify_rows < self.k_max + 1:
+            dec.enable_verify(self.k_max + 1)
         self.ar = torch.arange(dec.max_len, device=dec.dev)
         self._v_graphs: dict = {}
         self._v_pool = None
         self._v_bufs: dict = {}
         self._s_graphs: dict = {}
         self._s_buf: dict | None = None
+        self._prefix_ckpts: list[dict] = []
+        self._last_prefill_logits: torch.Tensor | None = None
+
+    def clear_prefix_cache(self):
+        """Drop any cached prefix KV/recurrent/indexer snapshots."""
+        self._prefix_ckpts.clear()
 
     def _ensure_step_buf(self) -> dict:
         if self._s_buf is None:
@@ -2924,8 +2941,9 @@ class Qwen4MTPSpecRunner:
         dec = self.dec
         if dec.dev.type != "cuda":
             return
-        self.mtp.warmup_graphs(p0, k=k)
-        T_max = min(k, self.k_max) + 1
+        if self.mtp is not None and k > 0:
+            self.mtp.warmup_graphs(p0, k=k)
+        T_max = min(max(k, 1), self.k_max) + 1
         is_sparse = (p0 + n_new + T_max) > dec.idx_budget
         cap = min(
             dec.idx_state.max_groups,
@@ -2937,6 +2955,7 @@ class Qwen4MTPSpecRunner:
         self._ensure_step_buf()
         for cg in (False, True):
             self._get_step_graph(cg, is_sparse, cap)
+        self.clear_prefix_cache()
 
     def _ensure_verify_buf(self, T: int) -> dict:
         if T not in self._v_bufs:
@@ -2983,30 +3002,47 @@ class Qwen4MTPSpecRunner:
         allowed = self.ar[:end_pos][None, :] <= positions[:, None]
         return torch.where(allowed, 0.0, float("-inf")).to(self.dec.dtype)[None, None]
 
-    def prefill_long(self, prompt: torch.Tensor, chunk: int = 512) -> tuple[int, torch.Tensor]:
-        """Chunked prefill of main model + MTP KV & indexer caches; returns (first_tok, last_hc_hidden)."""
+    def prefill_long(
+        self,
+        prompt: torch.Tensor,
+        chunk: int = 512,
+        start: int = 0,
+        prev_last_hc: torch.Tensor | None = None,
+    ) -> tuple[int, torch.Tensor]:
+        """Chunked prefill of main model + optional MTP KV & indexer caches; supports resuming from `start`."""
         dec, mtp = self.dec, self.mtp
         P = prompt.shape[0]
-        dec.conv_state.zero_()
-        dec.rec_state.zero_()
-        dec.ple_conv_state.zero_()
-        dec.ple_token_hist.fill_(dec.ple_eos_id)
-        dec.idx_state.zero_()
-        mtp.idx_state.zero_()
+        if start == 0:
+            dec.conv_state.zero_()
+            dec.rec_state.zero_()
+            dec.ple_conv_state.zero_()
+            dec.ple_token_hist.fill_(dec.ple_eos_id)
+            dec.idx_state.zero_()
+            if mtp is not None:
+                mtp.idx_state.zero_()
 
         dec.extending = True
         last_hc = None
         first_id = 0
+        carry_hc = prev_last_hc
         try:
-            for s0 in range(0, P, chunk):
+            for s0 in range(start, P, chunk):
                 s1 = min(P, s0 + chunk)
                 pos = torch.arange(s0, s1, device=dec.dev)
                 lg = dec.forward(prompt[s0:s1], pos, self._mask(pos), return_logits="last" if s1 == P else False)
                 hp = dec.last_hc_hidden
-                n = min(s1, P - 1) - s0
-                if n > 0:
-                    mp = torch.arange(s0 + 1, s0 + 1 + n, device=dec.dev)
-                    mtp.forward(prompt[s0 + 1:s0 + 1 + n], hp[:n], mp, self._mask(mp), return_logits=False)
+                if mtp is not None:
+                    n_chunk = s1 - s0
+                    if carry_hc is None:
+                        m_len = n_chunk - 1
+                        if m_len > 0:
+                            mp = torch.arange(s0 + 1, s1, device=dec.dev)
+                            mtp.forward(prompt[s0 + 1 : s1], hp[:m_len], mp, self._mask(mp), return_logits=False)
+                    else:
+                        hc_in = carry_hc if n_chunk == 1 else torch.cat([carry_hc, hp[: n_chunk - 1]], dim=0)
+                        mp = torch.arange(s0, s1, device=dec.dev)
+                        mtp.forward(prompt[s0:s1], hc_in, mp, self._mask(mp), return_logits=False)
+                    carry_hc = hp[-1:].clone()
                 if s1 == P:
                     self._last_prefill_logits = lg[-1:].float().detach()
                     first_id = int(dec.greedy(lg[-1:]))
@@ -3014,6 +3050,125 @@ class Qwen4MTPSpecRunner:
         finally:
             dec.extending = False
         return first_id, last_hc
+
+    def _save_prefix_ckpt(
+        self,
+        tokens: list[int],
+        last_hc: torch.Tensor,
+        first_id: int,
+        last_logits: torch.Tensor | None = None,
+    ):
+        dec, mtp = self.dec, self.mtp
+        ckpt = {
+            "tokens": list(tokens),
+            "dec_snap": _snap_to_cpu(dec.snapshot()),
+            "mtp_snap": _snap_to_cpu(mtp.idx_state.snapshot()) if mtp is not None else None,
+            "last_hc": last_hc.detach().cpu().clone(),
+            "first_id": int(first_id),
+            "last_logits": last_logits.detach().cpu().clone() if last_logits is not None else None,
+        }
+        # Keep existing shorter prefix checkpoints (e.g. prompt-end) plus this checkpoint (at most 2 total)
+        kept = [c for c in self._prefix_ckpts if len(c["tokens"]) < len(tokens)]
+        kept.append(ckpt)
+        self._prefix_ckpts = kept[-2:]
+
+    def prefill_with_cache(
+        self,
+        prompt: torch.Tensor,
+        chunk: int = 512,
+        prefix_cache: bool = True,
+    ) -> tuple[int, torch.Tensor, int]:
+        """Prefill `prompt`, reusing longest cached KV + recurrent/indexer prefix if aligned."""
+        P = int(prompt.shape[0])
+        if not prefix_cache or P < 8 or P > self.dec.max_len:
+            self._prefix_ckpts.clear()
+            first_id, last_hc = self.prefill_long(prompt, chunk=chunk, start=0)
+            return first_id, last_hc, 0
+
+        prompt_list = prompt.tolist()
+        best_ckpt = None
+        for ck in self._prefix_ckpts:
+            clen = len(ck["tokens"])
+            if 8 <= clen <= P and prompt_list[:clen] == ck["tokens"]:
+                if best_ckpt is None or clen > len(best_ckpt["tokens"]):
+                    best_ckpt = ck
+
+        if best_ckpt is not None:
+            L = len(best_ckpt["tokens"])
+            if self.mtp is not None and best_ckpt["mtp_snap"] is None:
+                best_ckpt = None
+            else:
+                self.dec.restore(best_ckpt["dec_snap"])
+                if self.mtp is not None and best_ckpt["mtp_snap"] is not None:
+                    self.mtp.idx_state.restore(best_ckpt["mtp_snap"])
+                self._prefix_ckpts = [c for c in self._prefix_ckpts if len(c["tokens"]) <= L]
+                if L == P:
+                    if best_ckpt["last_logits"] is not None:
+                        self._last_prefill_logits = best_ckpt["last_logits"].to(self.dec.dev)
+                    return int(best_ckpt["first_id"]), best_ckpt["last_hc"].to(self.dec.dev), L
+                last_hc_prev = best_ckpt["last_hc"].to(self.dec.dev)
+                first_id, last_hc = self.prefill_long(prompt, chunk=chunk, start=L, prev_last_hc=last_hc_prev)
+                self._save_prefix_ckpt(prompt_list, last_hc, first_id, self._last_prefill_logits)
+                return first_id, last_hc, L
+
+        self._prefix_ckpts.clear()
+        first_id, last_hc = self.prefill_long(prompt, chunk=chunk, start=0)
+        self._save_prefix_ckpt(prompt_list, last_hc, first_id, self._last_prefill_logits)
+        return first_id, last_hc, 0
+
+    def _flush_mtp_backlog(
+        self,
+        mtp_backlog: list[tuple[torch.Tensor, torch.Tensor, int]],
+        tail_tok: torch.Tensor | None,
+        tail_h: torch.Tensor | None,
+        tail_p0: int | None,
+        return_logits: bool,
+        use_cuda_graph: bool = True,
+    ):
+        """Synchronize deferred MTP forward steps skipped during Prompt N-Gram Lookup rounds."""
+        if self.mtp is None:
+            return None, None
+        parts_tok: list[torch.Tensor] = []
+        parts_h: list[torch.Tensor] = []
+        p_start: int | None = None
+        for bt, bh, bp in mtp_backlog:
+            if bt.numel() == 0:
+                continue
+            if p_start is None:
+                p_start = bp
+            parts_tok.append(bt)
+            parts_h.append(bh)
+        if tail_tok is not None and tail_h is not None and tail_tok.numel() > 0:
+            if p_start is None:
+                p_start = tail_p0
+            parts_tok.append(tail_tok)
+            parts_h.append(tail_h)
+        mtp_backlog.clear()
+        if not parts_tok or p_start is None:
+            return None, None
+
+        cat_tok = parts_tok[0] if len(parts_tok) == 1 else torch.cat(parts_tok, dim=0)
+        cat_h = parts_h[0] if len(parts_h) == 1 else torch.cat(parts_h, dim=0)
+        total = int(cat_tok.shape[0])
+
+        if use_cuda_graph and self.dec.dev.type == "cuda":
+            step_max = self.k_max + 1
+            d_last = 0
+            h_last = self.mtp._g_out_h
+            for off in range(0, total, step_max):
+                end = min(total, off + step_max)
+                d_last, h_last = self.mtp.step_graphed(cat_tok[off:end], None, cat_h[off:end], p_start + off)
+            return (d_last, h_last) if return_logits else (None, None)
+
+        mlg, mhid = None, None
+        for off in range(0, total, 256):
+            end = min(total, off + 256)
+            want_lg = return_logits and (end == total)
+            mp = torch.arange(p_start + off, p_start + end, device=self.dec.dev, dtype=torch.long)
+            mlg, mhid = self.mtp.forward(cat_tok[off:end], cat_h[off:end], mp, self._mask(mp), return_logits=want_lg)
+        if not return_logits or mlg is None or mhid is None:
+            return None, None
+        return int(self.dec.greedy(mlg[-1:])), mhid[-1:]
 
     def generate(
         self,
@@ -3024,21 +3179,41 @@ class Qwen4MTPSpecRunner:
         chunk: int = 512,
         stop_tokens: set[int] | None = None,
         use_cuda_graph: bool = True,
+        prefix_cache: bool = False,
+        prompt_lookup: bool = False,
         on_tokens=None,
         stop_event=None,
     ) -> dict:
-        """Exact greedy generation with optional adaptive k=0..k_max EMA gating."""
+        """Exact greedy generation with optional Prefix KV Cache, Prompt N-Gram Lookup, and MTP speculation."""
         import time
 
         P = prompt.shape[0]
+        prompt_tokens = prompt.tolist() if (prompt_lookup or prefix_cache) else None
         t0 = time.perf_counter()
-        first_id, last_hc = self.prefill_long(prompt, chunk=chunk)
+        if prefix_cache:
+            first_id, last_hc, prefix_hit_tokens = self.prefill_with_cache(prompt, chunk=chunk, prefix_cache=True)
+        else:
+            self._prefix_ckpts.clear()
+            first_id, last_hc = self.prefill_long(prompt, chunk=chunk, start=0)
+            prefix_hit_tokens = 0
         torch.cuda.synchronize()
         prefill_s = time.perf_counter() - t0
         return self.generate_from_prefill(
-            first_id, last_hc, P, max_new_tokens=max_new_tokens, k=k, adaptive=adaptive,
-            stop_tokens=stop_tokens, use_cuda_graph=use_cuda_graph, prefill_s=prefill_s,
-            on_tokens=on_tokens, stop_event=stop_event,
+            first_id,
+            last_hc,
+            P,
+            max_new_tokens=max_new_tokens,
+            k=k,
+            adaptive=adaptive,
+            stop_tokens=stop_tokens,
+            use_cuda_graph=use_cuda_graph,
+            prefill_s=prefill_s,
+            prefix_cache=prefix_cache,
+            prompt_lookup=prompt_lookup,
+            prompt_tokens=prompt_tokens,
+            prefix_hit_tokens=prefix_hit_tokens,
+            on_tokens=on_tokens,
+            stop_event=stop_event,
         )
 
     def generate_from_prefill(
@@ -3052,6 +3227,10 @@ class Qwen4MTPSpecRunner:
         stop_tokens: set[int] | None = None,
         use_cuda_graph: bool = True,
         prefill_s: float = 0.0,
+        prefix_cache: bool = False,
+        prompt_lookup: bool = False,
+        prompt_tokens: list[int] | None = None,
+        prefix_hit_tokens: int = 0,
         on_tokens=None,
         stop_event=None,
     ) -> dict:
@@ -3064,13 +3243,32 @@ class Qwen4MTPSpecRunner:
         if max_new_tokens <= 1:
             if on_tokens is not None and max_new_tokens == 1:
                 on_tokens([first_id])
-            return {"tokens": [first_id] if max_new_tokens >= 1 else [], "prefill_s": prefill_s, "decode_s": 0.0, "accept_rate": 0.0, "tokens_per_s": 0.0}
+            return {
+                "tokens": [first_id] if max_new_tokens >= 1 else [],
+                "prefill_s": prefill_s,
+                "decode_s": 0.0,
+                "accept_rate": 0.0,
+                "tokens_per_s": 0.0,
+                "prefix_hit_tokens": prefix_hit_tokens,
+                "lookup_drafted": 0,
+                "lookup_accepted": 0,
+            }
 
         out_tokens = [first_id]
         if on_tokens is not None:
             on_tokens([first_id])
         if (stop_tokens and first_id in stop_tokens) or (stop_event is not None and stop_event.is_set()):
-            return {"tokens": out_tokens, "prefill_s": prefill_s, "decode_s": 0.0, "accept_rate": 0.0, "tokens_per_s": 0.0}
+            return {
+                "tokens": out_tokens,
+                "prefill_s": prefill_s,
+                "decode_s": 0.0,
+                "accept_rate": 0.0,
+                "tokens_per_s": 0.0,
+                "prefix_hit_tokens": prefix_hit_tokens,
+                "lookup_drafted": 0,
+                "lookup_accepted": 0,
+            }
+
         prev_h_buf = torch.empty((self.k_max + 1, dec.hc_dim), device=dec.dev, dtype=dec.dtype)
         prev_h_buf[:1].copy_(last_hc)
         prev_h = prev_h_buf[:1]
@@ -3084,20 +3282,40 @@ class Qwen4MTPSpecRunner:
         p = P
         cur_tok = first_id
 
-        cur_k = min(k, self.k_max)
+        cur_k = max(0, min(k, self.k_max))
+        k_lookup_max = max(1, min(k if k > 0 else 3, self.k_max))
         ema_acc = 0.85
         rounds = 0
         drafted = 0
         accepted = 0
+        lookup_drafted = 0
+        lookup_accepted = 0
         zero_streak = 0
+        cut_early = False
+        cancelled = False
+
+        use_lookup = bool(prompt_lookup and prompt_tokens is not None)
+        seq: list[int] = (list(prompt_tokens[-16384:]) + [first_id]) if use_lookup else []
+        ngram_next: dict[tuple[int, int, int], int] = {}
+        indexed_up_to = 0
+        if use_lookup and len(seq) >= 4:
+            limit_init = len(seq) - 3
+            for idx_i in range(limit_init):
+                ngram_next[(seq[idx_i], seq[idx_i + 1], seq[idx_i + 2])] = idx_i + 3
+            indexed_up_to = limit_init
+
+        mtp_backlog: list[tuple[torch.Tensor, torch.Tensor, int]] = []
 
         torch.cuda.synchronize()
         td0 = time.perf_counter()
         while len(out_tokens) < max_new_tokens:
             if stop_event is not None and stop_event.is_set():
+                cancelled = True
                 break
             rem = max_new_tokens - len(out_tokens)
-            if adaptive and (zero_streak >= 8 or ema_acc < 0.18):
+            if mtp is None or cur_k == 0:
+                use_k = 0
+            elif adaptive and (zero_streak >= 8 or ema_acc < 0.18):
                 use_k = 0
             elif adaptive and ema_acc < 0.36:
                 use_k = min(1, cur_k, rem)
@@ -3106,10 +3324,28 @@ class Qwen4MTPSpecRunner:
             else:
                 use_k = min(cur_k, rem)
 
-            if use_k == 0:
+            # Zero-cost Prompt N-Gram Lookup check (Basalt style): proposes exact repeats straight to verify
+            lookup_cand: list[int] | None = None
+            if use_lookup and rem >= 1 and len(seq) >= 4:
+                m_pos = ngram_next.get((seq[-3], seq[-2], seq[-1]))
+                if m_pos is not None and m_pos < len(seq):
+                    k_cap = min(k_lookup_max, rem)
+                    cand = seq[m_pos : min(len(seq), m_pos + k_cap)]
+                    min_match = 1 if use_k == 0 else 2
+                    if len(cand) >= min_match:
+                        lookup_cand = cand
+
+            if lookup_cand is None and use_k == 0:
                 n_feed = prev_n + 1
-                if use_cuda_graph and dec.dev.type == "cuda" and n_feed <= self.k_max + 1:
-                    mtp.step_graphed(prev_tok[:n_feed], None, prev_h[:n_feed], prev_p0 + 1)
+                if use_cuda_graph and dec.dev.type == "cuda" and (mtp is None or n_feed <= self.k_max + 1):
+                    if mtp is not None:
+                        if mtp_backlog:
+                            self._flush_mtp_backlog(
+                                mtp_backlog, prev_tok[:n_feed], prev_h[:n_feed], prev_p0 + 1,
+                                return_logits=False, use_cuda_graph=True,
+                            )
+                        else:
+                            mtp.step_graphed(prev_tok[:n_feed], None, prev_h[:n_feed], prev_p0 + 1)
                     is_sparse = (p + 1) > dec.idx_budget
                     commit_grp = (p % dec.idx_cr) == (dec.idx_cr - 1)
                     cap = min(
@@ -3131,16 +3367,31 @@ class Qwen4MTPSpecRunner:
                     prev_h_buf[:1].copy_(dec._v_hc_out[:1])
                     prev_h = prev_h_buf[:1]
                 else:
-                    mpos = torch.arange(prev_p0 + 1, prev_p0 + 1 + n_feed, device=dec.dev, dtype=torch.long)
-                    mtp.forward(prev_tok[:n_feed], prev_h[:n_feed], mpos, self._mask(mpos), return_logits=False)
+                    if mtp is not None:
+                        if mtp_backlog:
+                            self._flush_mtp_backlog(
+                                mtp_backlog, prev_tok[:n_feed], prev_h[:n_feed], prev_p0 + 1,
+                                return_logits=False, use_cuda_graph=False,
+                            )
+                        else:
+                            mpos = torch.arange(prev_p0 + 1, prev_p0 + 1 + n_feed, device=dec.dev, dtype=torch.long)
+                            mtp.forward(prev_tok[:n_feed], prev_h[:n_feed], mpos, self._mask(mpos), return_logits=False)
                     pos = torch.tensor([p], device=dec.dev, dtype=torch.long)
                     tok_t = torch.tensor([cur_tok], device=dec.dev, dtype=torch.long)
                     lg = dec.forward(tok_t, pos, self._mask(pos), return_logits=True)
                     nxt = int(dec.greedy(lg[-1:]))
-                    prev_h = dec.last_hc_hidden
+                    prev_h_buf[:1].copy_(dec.last_hc_hidden[-1:])
+                    prev_h = prev_h_buf[:1]
                 out_tokens.append(nxt)
                 if on_tokens is not None:
                     on_tokens([nxt])
+                if use_lookup:
+                    seq.append(nxt)
+                    if len(seq) >= 4:
+                        new_limit = len(seq) - 3
+                        for idx_i in range(indexed_up_to, new_limit):
+                            ngram_next[(seq[idx_i], seq[idx_i + 1], seq[idx_i + 2])] = idx_i + 3
+                        indexed_up_to = new_limit
                 prev_tok_buf[0] = nxt
                 prev_tok = prev_tok_buf[:1]
                 prev_n = 0
@@ -3148,43 +3399,73 @@ class Qwen4MTPSpecRunner:
                 p += 1
                 cur_tok = nxt
                 rounds += 1
-                if (stop_tokens and nxt in stop_tokens) or (stop_event is not None and stop_event.is_set()):
+                if stop_tokens and nxt in stop_tokens:
+                    break
+                if stop_event is not None and stop_event.is_set():
+                    cancelled = True
                     break
                 if adaptive and (rounds % 16 == 0):
-                    # Periodic probe
                     ema_acc = max(ema_acc, 0.55)
                     zero_streak = 0
                 continue
 
-            # 1: MTP over accepted ground-truth rows only (0..prev_n) -> d_1 from last accepted row
-            n_feed = prev_n + 1
-            if use_cuda_graph and dec.dev.type == "cuda":
-                d1, _ = mtp.step_graphed(prev_tok[:n_feed], None, prev_h[:n_feed], prev_p0 + 1)
-                draft_ids = [cur_tok, d1]
-                # 2: chain d_2 .. d_k via CUDA-graphed T=1 steps under idx_state snapshot
-                if use_k >= 2:
-                    mtp_idx_snap = mtp.idx_state.snapshot()
-                    for j in range(2, use_k + 1):
-                        dj, _ = mtp.step_graphed(None, draft_ids[-1], None, p + j - 1)
-                        draft_ids.append(dj)
-                    mtp.idx_state.restore(mtp_idx_snap)
+            used_lookup_this_round = lookup_cand is not None
+            if used_lookup_this_round:
+                assert lookup_cand is not None
+                round_k = len(lookup_cand)
+                draft_ids = [cur_tok] + lookup_cand
+                if mtp is not None:
+                    mtp_backlog.append((prev_tok[: prev_n + 1].clone(), prev_h[: prev_n + 1].clone(), prev_p0 + 1))
             else:
-                mpos = torch.arange(prev_p0 + 1, prev_p0 + 1 + n_feed, device=dec.dev, dtype=torch.long)
-                mlg, mhid = mtp.forward(prev_tok[:n_feed], prev_h[:n_feed], mpos, self._mask(mpos), return_logits=True)
-                d1 = int(dec.greedy(mlg[-1:]))
-                h = mhid[-1:]
-                draft_ids = [cur_tok, d1]
-                if use_k >= 2:
-                    mtp_idx_snap = mtp.idx_state.snapshot()
-                    for j in range(2, use_k + 1):
-                        pj = torch.tensor([p + j - 1], device=dec.dev, dtype=torch.long)
-                        dt = torch.tensor([draft_ids[-1]], device=dec.dev, dtype=torch.long)
-                        mlg, h = mtp.forward(dt, h, pj, self._mask(pj), return_logits=True)
-                        draft_ids.append(int(dec.greedy(mlg[-1:])))
-                    mtp.idx_state.restore(mtp_idx_snap)
+                assert mtp is not None
+                round_k = use_k
+                n_feed = prev_n + 1
+                if mtp_backlog:
+                    d1, mhid = self._flush_mtp_backlog(
+                        mtp_backlog, prev_tok[:n_feed], prev_h[:n_feed], prev_p0 + 1,
+                        return_logits=True, use_cuda_graph=use_cuda_graph,
+                    )
+                    draft_ids = [cur_tok, d1]
+                    if round_k >= 2:
+                        mtp_idx_snap = mtp.idx_state.snapshot()
+                        if use_cuda_graph and dec.dev.type == "cuda":
+                            for j in range(2, round_k + 1):
+                                dj, _ = mtp.step_graphed(None, draft_ids[-1], None, p + j - 1)
+                                draft_ids.append(dj)
+                        else:
+                            h = mhid
+                            for j in range(2, round_k + 1):
+                                pj = torch.tensor([p + j - 1], device=dec.dev, dtype=torch.long)
+                                dt = torch.tensor([draft_ids[-1]], device=dec.dev, dtype=torch.long)
+                                mlg, h = mtp.forward(dt, h, pj, self._mask(pj), return_logits=True)
+                                draft_ids.append(int(dec.greedy(mlg[-1:])))
+                        mtp.idx_state.restore(mtp_idx_snap)
+                elif use_cuda_graph and dec.dev.type == "cuda":
+                    d1, _ = mtp.step_graphed(prev_tok[:n_feed], None, prev_h[:n_feed], prev_p0 + 1)
+                    draft_ids = [cur_tok, d1]
+                    if round_k >= 2:
+                        mtp_idx_snap = mtp.idx_state.snapshot()
+                        for j in range(2, round_k + 1):
+                            dj, _ = mtp.step_graphed(None, draft_ids[-1], None, p + j - 1)
+                            draft_ids.append(dj)
+                        mtp.idx_state.restore(mtp_idx_snap)
+                else:
+                    mpos = torch.arange(prev_p0 + 1, prev_p0 + 1 + n_feed, device=dec.dev, dtype=torch.long)
+                    mlg, mhid = mtp.forward(prev_tok[:n_feed], prev_h[:n_feed], mpos, self._mask(mpos), return_logits=True)
+                    d1 = int(dec.greedy(mlg[-1:]))
+                    h = mhid[-1:]
+                    draft_ids = [cur_tok, d1]
+                    if round_k >= 2:
+                        mtp_idx_snap = mtp.idx_state.snapshot()
+                        for j in range(2, round_k + 1):
+                            pj = torch.tensor([p + j - 1], device=dec.dev, dtype=torch.long)
+                            dt = torch.tensor([draft_ids[-1]], device=dec.dev, dtype=torch.long)
+                            mlg, h = mtp.forward(dt, h, pj, self._mask(pj), return_logits=True)
+                            draft_ids.append(int(dec.greedy(mlg[-1:])))
+                        mtp.idx_state.restore(mtp_idx_snap)
 
-            # 3: Target parallel verify of [cur_tok, d_1 .. d_k]
-            T_v = use_k + 1
+            # Target parallel verify of [cur_tok, d_1 .. d_k]
+            T_v = round_k + 1
             if use_cuda_graph and dec.dev.type == "cuda":
                 for idx_t, val_t in enumerate(draft_ids):
                     pt_cpu_buf[idx_t] = val_t
@@ -3213,48 +3494,85 @@ class Qwen4MTPSpecRunner:
                 vhc = dec.last_hc_hidden
 
             n_acc = 0
-            for j in range(use_k):
+            for j in range(round_k):
                 if draft_ids[j + 1] == g[j]:
                     n_acc += 1
                 else:
                     break
             dec.commit(n_acc)
 
-            emitted = g[:n_acc + 1]
+            emitted = g[: n_acc + 1]
             if stop_tokens:
                 cut = next((i for i, t in enumerate(emitted) if t in stop_tokens), None)
                 if cut is not None:
-                    emitted = emitted[:cut + 1]
+                    if cut < n_acc:
+                        cut_early = True
+                    emitted = emitted[: cut + 1]
             out_tokens.extend(emitted)
             if on_tokens is not None and emitted:
                 on_tokens(emitted)
+            if use_lookup and emitted:
+                seq.extend(emitted)
+                if len(seq) >= 4:
+                    new_limit = len(seq) - 3
+                    for idx_i in range(indexed_up_to, new_limit):
+                        ngram_next[(seq[idx_i], seq[idx_i + 1], seq[idx_i + 2])] = idx_i + 3
+                    indexed_up_to = new_limit
+
             rounds += 1
-            drafted += use_k
+            drafted += round_k
             accepted += n_acc
-            if adaptive:
-                obs = n_acc / use_k
+            if used_lookup_this_round:
+                lookup_drafted += round_k
+                lookup_accepted += n_acc
+            elif adaptive and round_k > 0:
+                obs = n_acc / round_k
                 ema_acc = 0.7 * ema_acc + 0.3 * obs
                 zero_streak = (zero_streak + 1) if n_acc == 0 else 0
 
             last_emitted = emitted[-1]
-            if (stop_tokens and any(t in stop_tokens for t in emitted)) or (stop_event is not None and stop_event.is_set()):
-                break
+            if not cut_early:
+                n_next = n_acc + 1
+                prev_h_buf[:n_next].copy_(vhc[:n_next])
+                prev_h = prev_h_buf[:n_next]
+                for j_tok in range(n_acc):
+                    pt_cpu_buf[j_tok] = draft_ids[j_tok + 1]
+                pt_cpu_buf[n_acc] = last_emitted
+                prev_tok_buf[:n_next].copy_(pt_cpu_buf[:n_next].to(dec.dev, non_blocking=True))
+                prev_tok = prev_tok_buf[:n_next]
+                prev_n = n_acc
+                prev_p0 = p
+                p += n_acc + 1
+                cur_tok = last_emitted
 
-            n_next = n_acc + 1
-            prev_h_buf[:n_next].copy_(vhc[:n_next])
-            prev_h = prev_h_buf[:n_next]
-            for j_tok in range(n_acc):
-                pt_cpu_buf[j_tok] = draft_ids[j_tok + 1]
-            pt_cpu_buf[n_acc] = last_emitted
-            prev_tok_buf[:n_next].copy_(pt_cpu_buf[:n_next].to(dec.dev, non_blocking=True))
-            prev_tok = prev_tok_buf[:n_next]
-            prev_n = n_acc
-            prev_p0 = p
-            p += n_acc + 1
-            cur_tok = last_emitted
+            if stop_tokens and any(t in stop_tokens for t in emitted):
+                break
+            if stop_event is not None and stop_event.is_set():
+                cancelled = True
+                break
 
         torch.cuda.synchronize()
         decode_s = time.perf_counter() - td0
+
+        if (
+            prefix_cache
+            and prompt_tokens is not None
+            and not cancelled
+            and not cut_early
+            and len(out_tokens) >= 8
+            and (P + len(out_tokens) - 1) <= dec.max_len
+        ):
+            if mtp is not None and (mtp_backlog or prev_n > 0):
+                t_tail = prev_tok[:prev_n] if prev_n > 0 else None
+                h_tail = prev_h[:prev_n] if prev_n > 0 else None
+                self._flush_mtp_backlog(
+                    mtp_backlog, t_tail, h_tail, prev_p0 + 1,
+                    return_logits=False, use_cuda_graph=use_cuda_graph,
+                )
+            if mtp is None or not mtp_backlog:
+                cached_seq = list(prompt_tokens) + out_tokens[:-1]
+                self._save_prefix_ckpt(cached_seq, prev_h[prev_n : prev_n + 1], cur_tok, last_logits=None)
+
         made = max(0, len(out_tokens) - 1)
         return {
             "tokens": out_tokens[:max_new_tokens],
@@ -3265,5 +3583,8 @@ class Qwen4MTPSpecRunner:
             "rounds": rounds,
             "accepted": accepted,
             "drafted": drafted,
+            "prefix_hit_tokens": prefix_hit_tokens,
+            "lookup_drafted": lookup_drafted,
+            "lookup_accepted": lookup_accepted,
         }
 

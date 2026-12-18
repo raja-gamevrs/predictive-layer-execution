@@ -117,6 +117,7 @@ export default function App() {
     return saved === "light" ? "light" : "dark";
   });
   const [focusMode, setFocusMode] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewArtifactId, setPreviewArtifactId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -268,6 +269,11 @@ export default function App() {
     setPreviewOpen(true);
   };
 
+  const navigateTo = (next: ScreenId) => {
+    setScreen(next);
+    setMobileNavOpen(false);
+  };
+
   const sideNav = focusMode ? undefined : (
     <SideNav
       collapsible
@@ -281,7 +287,7 @@ export default function App() {
             icon={<Plus size={14} />}
             onClick={() => {
               handleNewThread();
-              setScreen("chat");
+              navigateTo("chat");
             }}
           />
         </div>
@@ -314,7 +320,10 @@ export default function App() {
                 variant="ghost"
                 isIconOnly
                 icon={<Settings size={14} />}
-                onClick={() => setSettingsOpen(true)}
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  setSettingsOpen(true);
+                }}
               />
             </HStack>
           </HStack>
@@ -326,20 +335,20 @@ export default function App() {
           label="Chat"
           icon={<MessageSquare size={16} />}
           isSelected={screen === "chat"}
-          onClick={() => setScreen("chat")}
+          onClick={() => navigateTo("chat")}
         />
         <SideNavItem
           label="Models & Setup"
           icon={<Cpu size={16} />}
           isSelected={screen === "models"}
           endContent={<Badge variant="neutral" label={String(models.length)} />}
-          onClick={() => setScreen("models")}
+          onClick={() => navigateTo("models")}
         />
         <SideNavItem
           label="Serving & Apps"
           icon={<Server size={16} />}
           isSelected={screen === "serving"}
-          onClick={() => setScreen("serving")}
+          onClick={() => navigateTo("serving")}
         />
         <SideNavItem
           label="Monitor"
@@ -350,13 +359,13 @@ export default function App() {
               <Badge variant="green" label={`${status.live_agg_tps.toFixed(0)}`} />
             ) : undefined
           }
-          onClick={() => setScreen("monitor")}
+          onClick={() => navigateTo("monitor")}
         />
         <SideNavItem
           label="Parallel Batch Lab"
           icon={<Layers size={16} />}
           isSelected={screen === "batch"}
-          onClick={() => setScreen("batch")}
+          onClick={() => navigateTo("batch")}
         />
       </SideNavSection>
 
@@ -369,7 +378,7 @@ export default function App() {
               isSelected={screen === "chat" && t.id === activeThread.id}
               onClick={() => {
                 setActiveThreadId(t.id);
-                setScreen("chat");
+                navigateTo("chat");
               }}
             />
           ))}
@@ -382,7 +391,7 @@ export default function App() {
     <TopNav
       heading={SCREEN_TITLES[screen]}
       startContent={
-        <HStack gap={2} align="center">
+        <HStack gap={2} align="center" style={{ flexWrap: "wrap" }}>
           {status?.state === "loading" ? (
             <StatusDot variant="warning" label="Loading" isPulsing />
           ) : null}
@@ -401,15 +410,19 @@ export default function App() {
       endContent={
         <HStack gap={2} align="center">
           {status && status.live_stream_tps > 0 ? (
-            <Badge variant="info" label={`${status.live_stream_tps.toFixed(1)} tok/s`} />
+            <span className="radan-hide-xs">
+              <Badge variant="info" label={`${status.live_stream_tps.toFixed(1)} tok/s`} />
+            </span>
           ) : null}
-          <Button
-            label={artifacts.length > 0 ? `Preview (${artifacts.length})` : "Preview"}
-            size="sm"
-            variant={previewOpen ? "primary" : "secondary"}
-            icon={<PanelRight size={14} />}
-            onClick={() => setPreviewOpen((v) => !v)}
-          />
+          {screen === "chat" || previewOpen ? (
+            <Button
+              label={artifacts.length > 0 ? `Preview (${artifacts.length})` : "Preview"}
+              size="sm"
+              variant={previewOpen ? "primary" : "secondary"}
+              icon={<PanelRight size={14} />}
+              onClick={() => setPreviewOpen((v) => !v)}
+            />
+          ) : null}
         </HStack>
       }
     />
@@ -417,7 +430,14 @@ export default function App() {
 
   return (
     <Theme theme={themes[defaultThemeSlug]} mode={themeMode}>
-      <AppShell variant="elevated" sideNav={sideNav} topNav={topNav} height="fill" contentPadding={0}>
+      <AppShell
+        variant="elevated"
+        sideNav={sideNav}
+        topNav={topNav}
+        mobileNav={{ isOpen: mobileNavOpen, onOpenChange: setMobileNavOpen }}
+        height="fill"
+        contentPadding={0}
+      >
         <VStack gap={0} style={{ height: "100%", minHeight: 0 }}>
           {connError ? (
             <div style={{ padding: "12px 18px 0" }}>

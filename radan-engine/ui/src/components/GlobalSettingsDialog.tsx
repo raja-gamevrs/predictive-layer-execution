@@ -39,43 +39,47 @@ export function GlobalSettingsDialog({
 
         <VStack gap={3}>
           <Text type="label">Default Max Output Tokens</Text>
-          <SegmentedControl
-            label="Default Max Output Tokens"
-            value={settings.defaultMaxTokensPreset}
-            onChange={(val) =>
-              onSaveSettings({ ...settings, defaultMaxTokensPreset: val as MaxTokensPreset })
-            }
-            size="sm"
-          >
-            <SegmentedControlItem value="4k" label="4K" />
-            <SegmentedControlItem value="32k" label="32K" />
-            <SegmentedControlItem value="128k" label="128K" />
-            <SegmentedControlItem value="unlimited" label="Unlimited" />
-          </SegmentedControl>
+          <div className="radan-scroll-x">
+            <SegmentedControl
+              label="Default Max Output Tokens"
+              value={settings.defaultMaxTokensPreset}
+              onChange={(val) =>
+                onSaveSettings({ ...settings, defaultMaxTokensPreset: val as MaxTokensPreset })
+              }
+              size="sm"
+            >
+              <SegmentedControlItem value="4k" label="4K" />
+              <SegmentedControlItem value="32k" label="32K" />
+              <SegmentedControlItem value="128k" label="128K" />
+              <SegmentedControlItem value="unlimited" label="Unlimited" />
+            </SegmentedControl>
+          </div>
         </VStack>
 
         <VStack gap={3}>
           <Text type="label">Unlimited Token Ceiling (Strata Global Profile)</Text>
-          <SegmentedControl
-            label="Unlimited Token Ceiling"
-            value={String(settings.unlimitedCeiling)}
-            onChange={(val) =>
-              onSaveSettings({
-                ...settings,
-                unlimitedCeiling: (Number(val) === 1048576 ? 1048576 : 262144) as UnlimitedCeiling,
-              })
-            }
-            size="sm"
-          >
-            <SegmentedControlItem value="262144" label="256K (262,144)" />
-            <SegmentedControlItem value="1048576" label="1M (1,048,576)" />
-          </SegmentedControl>
+          <div className="radan-scroll-x">
+            <SegmentedControl
+              label="Unlimited Token Ceiling"
+              value={String(settings.unlimitedCeiling)}
+              onChange={(val) =>
+                onSaveSettings({
+                  ...settings,
+                  unlimitedCeiling: (Number(val) === 1048576 ? 1048576 : 262144) as UnlimitedCeiling,
+                })
+              }
+              size="sm"
+            >
+              <SegmentedControlItem value="262144" label="256K (262,144)" />
+              <SegmentedControlItem value="1048576" label="1M (1,048,576)" />
+            </SegmentedControl>
+          </div>
           <Text type="supporting" color="secondary">
             Used whenever Max Tokens or Model Context is set to Unlimited (safely clamped at runtime to active KV capacity).
           </Text>
         </VStack>
 
-        <div className="radan-grid-2" style={{ gridTemplateColumns: "1fr 1fr", gap: 14 }}>
+        <div className="radan-dialog-grid-2">
           <Selector
             label="Default Reasoning Effort"
             options={[
@@ -108,7 +112,7 @@ export function GlobalSettingsDialog({
           />
         </div>
 
-        <div className="radan-grid-2" style={{ gridTemplateColumns: "1fr 1fr", gap: 14 }}>
+        <div className="radan-dialog-grid-2">
           <TextInput
             label="Default Temperature"
             value={settings.defaultTemperature}

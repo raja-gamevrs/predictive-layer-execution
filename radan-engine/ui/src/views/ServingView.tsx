@@ -169,12 +169,14 @@ radan bench --url ${origin} --streams 8 --max-tokens 64`;
           <HStack justify="between" align="center" style={{ flexWrap: "wrap", gap: 12 }}>
             <Heading level={4}>Request Inspector ({filteredRequests.length})</Heading>
             <HStack gap={3} align="center" style={{ flexWrap: "wrap" }}>
-              <SegmentedControl label="Filter requests" value={filter} onChange={setFilter} size="sm">
-                <SegmentedControlItem value="all" label="All" />
-                <SegmentedControlItem value="active" label="Active" />
-                <SegmentedControlItem value="completed" label="Completed" />
-                <SegmentedControlItem value="failed" label="Errors" />
-              </SegmentedControl>
+              <div className="radan-scroll-x">
+                <SegmentedControl label="Filter requests" value={filter} onChange={setFilter} size="sm">
+                  <SegmentedControlItem value="all" label="All" />
+                  <SegmentedControlItem value="active" label="Active" />
+                  <SegmentedControlItem value="completed" label="Completed" />
+                  <SegmentedControlItem value="failed" label="Errors" />
+                </SegmentedControl>
+              </div>
               <Button
                 label="Refresh"
                 size="sm"
@@ -185,14 +187,16 @@ radan bench --url ${origin} --streams 8 --max-tokens 64`;
             </HStack>
           </HStack>
 
-          <Table<RequestRow & Record<string, unknown>>
-            data={filteredRequests as Array<RequestRow & Record<string, unknown>>}
-            columns={columns as never}
-            idKey="id"
-            density="balanced"
-            hasHover
-            emptyState={<Text color="secondary">No inference requests recorded in this session yet.</Text>}
-          />
+          <div className="radan-table-scroll">
+            <Table<RequestRow & Record<string, unknown>>
+              data={filteredRequests as Array<RequestRow & Record<string, unknown>>}
+              columns={columns as never}
+              idKey="id"
+              density="balanced"
+              hasHover
+              emptyState={<Text color="secondary">No inference requests recorded in this session yet.</Text>}
+            />
+          </div>
         </VStack>
       </Card>
     </VStack>

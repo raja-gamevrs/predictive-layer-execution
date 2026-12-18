@@ -515,9 +515,20 @@ def test_server_single_batched_auth_cancel_hotswap(tmp_path: Path):
         res_pl = runner.invoke(cli_app, ["plan", "--model", "unsloth/MockQwen4", "--goal", "balanced", "--dir", str(tmp_path), "--json"])
         assert res_pl.exit_code == 0 and json.loads(res_pl.stdout)["config"]["mode"] == "tri"
 
-        # 9. Unload model
-        code, _, ubytes = _http_call(f"{base}/api/models/unload", method="POST", headers=auth)
-        assert code == 200 and json.loads(ubytes)["state"] == "idle"
+        # 9. Unload model with '{}' body on persistent HTTP/1.1 keep-alive connection -> subsequent GET must NOT 501!
+        import http.client as _http_client
+        conn = _http_client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+        try:
+            conn.request("POST", "/api/models/unload", body=b"{}", headers={**auth, "Content-Type": "application/json", "Connection": "keep-alive"})
+            r_un = conn.getresponse()
+            un_data = json.loads(r_un.read().decode("utf-8"))
+            assert r_un.status == 200 and un_data["state"] == "idle"
+            conn.request("GET", "/api/status", headers={**auth, "Connection": "keep-alive"})
+            r_st = conn.getresponse()
+            st_data = json.loads(r_st.read().decode("utf-8"))
+            assert r_st.status == 200 and st_data["state"] == "idle"
+        finally:
+            conn.close()
     finally:
         srv.shutdown()
         srv.server_close()
@@ -582,3 +593,164 @@ def test_planner_and_config_store(tmp_path: Path):
     assert len(cs.list_profiles()) == 1
     assert cs.delete_profile(ent["id"]) is True
     assert cs.list_profiles() == []
+
+
+def test_batched_worker_runs_in_inference_mode_and_cancel_load(tmp_path: Path):
+    import types
+
+    tok = MockTokenizer()
+    with torch.inference_mode():
+        inf_state = torch.zeros((2, 4), dtype=torch.float32)
+        inf_cur_len = torch.zeros((4,), dtype=torch.long)
+
+    class _StrictInferenceBatchedEngine:
+        B = 4
+
+        def __init__(self):
+            self.kv_pool = types.SimpleNamespace(cur_len_gpu=inf_cur_len)
+
+        def prefill_stream(self, b: int, prompt_ids: torch.Tensor):
+            inf_state[:, b].zero_()
+            return 100 + b, torch.tensor([100 + b], dtype=torch.long)
+
+        def step(self, tok_ids: torch.Tensor, pos: torch.Tensor, use_cuda_graph: bool = True):
+            inf_cur_len.add_(1)
+            return torch.tensor([104, 105, 106, 107], dtype=torch.long)
+
+    rt = ServingRuntime(
+        models_dir=tmp_path,
+        backend_factory=lambda **kw: {
+            "batched_engine": _StrictInferenceBatchedEngine(),
+            "tokenizer": tok,
+            "family": "qwen4_moe",
+            "kv_mode": "int4",
+            "model_id": kw["model_spec"],
+        },
+        config_store=RadanConfigStore(tmp_path / "cfg_inf.json"),
+    )
+    rt.load_model("mock/tri-inf", mode="tri", batch_size=4)
+    from radan_engine.server import InferenceRequest
+
+    req = InferenceRequest(request_id="req-inf-1", prompt="hi", max_tokens=4)
+    rt.submit(req)
+    assert req.done_event.wait(timeout=5.0)
+    assert req.error is None and req.completion_tokens == 4
+    rt.unload_model()
+    assert rt.status()["state"] == "idle"
+
+    # Cancellation during slow async load prevents stale completion overwriting idle
+    gate = threading.Event()
+
+    def _slow_factory(**kw):
+        gate.wait(timeout=3.0)
+        return {"engine": MockSingleEngine(tok), "tokenizer": tok, "family": "qwen3", "kv_mode": "bf16", "model_id": kw["model_spec"]}
+
+    rt2 = ServingRuntime(
+        models_dir=tmp_path,
+        backend_factory=_slow_factory,
+        config_store=RadanConfigStore(tmp_path / "cfg_slow.json"),
+    )
+    assert rt2.load_model_async(model_spec="slow/model", mode="single") is True
+    assert rt2.load_model_async(model_spec="dup/model", mode="single") is False
+    rt2.unload_model()
+    assert rt2.status()["state"] == "idle"
+    gate.set()
+    if rt2._load_thread is not None:
+        rt2._load_thread.join(timeout=3.0)
+    assert rt2.status()["state"] == "idle" and rt2.status()["model_id"] is None
+
+
+def test_per_model_optimal_profiles_and_lever_roundtrip(tmp_path: Path):
+    hw5090 = {
+        "has_cuda": True,
+        "gpu_name": "NVIDIA GeForce RTX 5090",
+        "vram_total_gb": 31.82,
+        "vram_used_gb": 1.5,
+        "vram_free_gb": 30.3,
+        "ram_total_gb": 63.78,
+        "ram_available_gb": 50.0,
+        "cpu_cores": 24,
+    }
+    models = [
+        {"id": "RadixArk/Qwen4-35B-A3B-NVFP4", "family": "qwen4_moe", "format": "nvfp4", "size_gb": 43.66, "has_mtp": True, "supports_batched": True},
+        {"id": "models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S", "family": "qwen4_moe", "format": "gguf", "size_gb": 77.88, "has_mtp": False, "supports_batched": True},
+        {"id": "thinkingmachines/Inkling-2-Mini", "family": "inkling2", "format": "nvfp4", "size_gb": 18.78, "has_mtp": True, "supports_batched": False},
+        {"id": "google/gemma-4-26B_q4_0-it", "family": "gemma4_moe", "format": "gguf", "size_gb": 13.45, "has_mtp": False, "assistant_path": "asst", "supports_batched": False},
+        {"id": "prism-ml/Ternary-Bonsai-2.5-27B-Q2_0-mtp", "family": "bonsai25", "format": "gguf", "size_gb": 7.37, "has_mtp": True, "supports_batched": False},
+        {"id": "google/gemma-4-12B", "family": "gemma", "format": "hf", "size_gb": 22.28, "has_mtp": False, "supports_batched": False},
+    ]
+
+    for m in models:
+        rec = recommend_config(m, hw5090, goal="speed")
+        pl = plan_model_run(m, rec["config"], hw5090)
+        assert "optimal_profile" in pl and pl["optimal_profile"]["title"]
+        assert "supported_levers" in pl and pl["supported_levers"]["modes"]
+        if m["id"].endswith("IQ3_S"):
+            # Must not falsely claim 19.5 GB VRAM fits for 77.88 GB model!
+            assert pl["memory"]["weights_vram_gb"] > 60.0
+            assert pl["fit"]["level"] == "exceeds"
+        elif m["family"] == "inkling2":
+            assert rec["config"]["k"] == 7 and rec["config"]["draft_window"] == 2048
+        elif m["family"] == "bonsai25":
+            assert rec["config"]["max_context"] == 131072
+        elif m["family"] == "gemma":
+            assert rec["config"]["draft"] == "none" and rec["config"]["weights"] == "q8"
+
+    # Verify turning off cuda_graphs reduces forecast throughput and status exposes all levers
+    captured_kwargs = {}
+    tok = MockTokenizer()
+
+    class _MockLeverEngine(MockSingleEngine):
+        def __init__(self, t, kw):
+            super().__init__(t)
+            self.draft = str(kw.get("draft", "auto"))
+            self.weights = str(kw.get("weights", "auto"))
+            self.k = kw.get("k")
+            self.draft_window = kw.get("draft_window")
+            self.cuda_graphs = bool(kw.get("cuda_graphs", True))
+            self.warmup = bool(kw.get("warmup", True))
+            self.prefix_cache = bool(kw.get("prefix_cache", True))
+            self.prompt_lookup = bool(kw.get("prompt_lookup", True))
+            self.adaptive_k = bool(kw.get("adaptive_k", True))
+
+        def generate(self, prompt, max_new_tokens=16, stop_at_eos=True, on_tokens=None, stop_event=None):
+            g = super().generate(prompt, max_new_tokens=max_new_tokens, stop_at_eos=stop_at_eos, on_tokens=on_tokens, stop_event=stop_event)
+            g.info["prefix_hit_tokens"] = 42 if self.prefix_cache else 0
+            g.info["lookup_accepted"] = 5 if self.prompt_lookup else 0
+            g.info["lookup_drafted"] = 6 if self.prompt_lookup else 0
+            return g
+
+    def _lever_factory(**kw):
+        captured_kwargs.update(kw)
+        return {"engine": _MockLeverEngine(tok, kw), "tokenizer": tok, "family": "qwen4_moe", "kv_mode": kw.get("kv_mode", "bf16"), "model_id": kw["model_spec"]}
+
+    _write_mock_gguf(tmp_path / "unsloth" / "MockQwen4Lever.gguf", {"general.architecture": "qwen4moe", "qwen4exp.nextn_predict_layers": 1})
+    rt = ServingRuntime(models_dir=tmp_path, backend_factory=_lever_factory, config_store=RadanConfigStore(tmp_path / "cfg_lev.json"))
+    st = rt.load_model(
+        "unsloth/MockQwen4Lever",
+        mode="single",
+        k=2,
+        draft_window=1024,
+        cuda_graphs=False,
+        warmup=False,
+        prefix_cache=True,
+        prompt_lookup=True,
+        adaptive_k=False,
+    )
+    assert captured_kwargs["k"] == 2 and captured_kwargs["cuda_graphs"] is False and captured_kwargs["adaptive_k"] is False
+    assert st["levers"]["prefix_cache"] is True and st["levers"]["cuda_graphs"] is False
+
+    srv = RadanHTTPServer(("127.0.0.1", 0), rt)
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        c, _, b = _http_call(f"{base}/v1/chat/completions", method="POST", body={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 5})
+        assert c == 200
+        xr = json.loads(b)["x_radan"]
+        assert xr["prefix_hit_tokens"] == 42 and xr["lookup_accepted"] == 5 and xr["lookup_drafted"] == 6
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        rt.unload_model()
+

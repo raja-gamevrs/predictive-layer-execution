@@ -79,6 +79,12 @@ function TelemetryInline({ t, streaming }: { t?: ChatTelemetry; streaming?: bool
       <Badge variant="neutral" label={`TTFT ${ttft !== undefined ? `${ttft.toFixed(3)}s` : "—"}`} />
       <Badge variant="neutral" label={`${toks ?? 0} toks`} />
       {acceptPct !== null ? <Badge variant={acceptVariant} label={`MTP ${acceptPct}%`} /> : null}
+      {(t?.prefix_hit_tokens ?? 0) > 0 ? (
+        <Badge variant="teal" label={`Prefix +${t?.prefix_hit_tokens} toks`} />
+      ) : null}
+      {(t?.lookup_accepted ?? 0) > 0 ? (
+        <Badge variant="info" label={`Lookup +${t?.lookup_accepted}`} />
+      ) : null}
       {dec !== undefined ? <Badge variant="neutral" label={`Decode ${dec.toFixed(2)}s`} /> : null}
       {t?.mode ? (
         <Badge
@@ -558,13 +564,14 @@ export function ChatView({
                   <div className="radan-divider" />
                   <VStack gap={2}>
                     {STARTER_PROMPTS.map((p, idx) => (
-                      <Button
+                      <button
                         key={idx}
-                        label={p}
-                        variant="secondary"
-                        size="md"
+                        type="button"
+                        className="radan-starter-btn"
                         onClick={() => void sendPrompt(p)}
-                      />
+                      >
+                        {p}
+                      </button>
                     ))}
                   </VStack>
                 </VStack>
@@ -600,8 +607,8 @@ export function ChatView({
                       return (
                         <div className="radan-asst-msg">
                           <div className="radan-asst-header">
-                            <HStack gap={2} align="center">
-                              <Text type="label" weight="semibold">
+                            <HStack gap={2} align="center" style={{ flexWrap: "wrap", minWidth: 0 }}>
+                              <Text type="label" weight="semibold" style={{ wordBreak: "break-word" }}>
                                 {asstMsg.model || "Radan"}
                               </Text>
                               {asstMsg.createdAt ? (
@@ -745,7 +752,7 @@ export function ChatView({
             }
             drawer={drawerContent}
             footerActions={
-              <HStack gap={2} align="center" style={{ flexWrap: "wrap" }}>
+              <HStack gap={2} align="center" style={{ flexWrap: "wrap", minWidth: 0 }}>
                 <Button
                   label="Parameters"
                   size="sm"

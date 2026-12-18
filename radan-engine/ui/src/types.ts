@@ -50,6 +50,7 @@ export interface ServerStatus {
   max_context: number;
   batch_size: number;
   tri_budget: number;
+  levers?: Partial<PlanConfig>;
   load_elapsed_s: number;
   gpu_name: string;
   vram: {
@@ -96,8 +97,38 @@ export interface PlanConfig {
   kv_mode: string;
   max_context: number;
   draft: string;
+  k: number;
   weights: string;
+  draft_window: number | null;
   vram_ceiling_gb: number;
+  cuda_graphs: boolean;
+  warmup: boolean;
+  prefix_cache: boolean;
+  prompt_lookup: boolean;
+  adaptive_k: boolean;
+}
+
+export interface SupportedLevers {
+  modes: ServingMode[];
+  draft_options: string[];
+  weight_options: string[];
+  kv_options: string[];
+  k_max: number;
+  supports_cuda_graphs: boolean;
+  supports_warmup: boolean;
+  supports_prefix_cache: boolean;
+  supports_prompt_lookup: boolean;
+  supports_adaptive_k: boolean;
+  supports_draft_window: boolean;
+  supports_batched: boolean;
+}
+
+export interface OptimalProfile {
+  title: string;
+  rationale: string;
+  philosophy_tags: string[];
+  benchmark_range: string;
+  config: PlanConfig;
 }
 
 export interface PlanResponse {
@@ -108,10 +139,13 @@ export interface PlanResponse {
     headroom: string;
     config: PlanConfig;
     reasons: string[];
+    optimal_profile?: OptimalProfile;
   };
   config: PlanConfig;
   plan: {
     effective_kv_mode: string;
+    supported_levers?: SupportedLevers;
+    optimal_profile?: OptimalProfile;
     memory: {
       weights_vram_gb: number;
       drafter_vram_gb: number;
@@ -174,6 +208,9 @@ export interface ChatTelemetry {
   decode_s?: number;
   elapsed_s?: number;
   accept_rate?: number | null;
+  prefix_hit_tokens?: number;
+  lookup_drafted?: number;
+  lookup_accepted?: number;
   prompt_tokens?: number;
   completion_tokens?: number;
   mode?: string;

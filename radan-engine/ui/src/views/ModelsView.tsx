@@ -1,5 +1,21 @@
 import { useEffect, useMemo, useState } from "react";
-import { Bookmark, CheckCircle2, Cpu, Gauge, HardDrive, Layers, Play, RefreshCw, ShieldCheck, Square, Trash2, Zap } from "lucide-react";
+import {
+  Bookmark,
+  CheckCircle2,
+  Cpu,
+  Gauge,
+  HardDrive,
+  Layers,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  Trash2,
+  Zap,
+} from "lucide-react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -30,11 +46,33 @@ interface ModelsViewProps {
 }
 
 const GOALS: Array<{ id: GoalId; title: string; subtitle: string; hint: string }> = [
-  { id: "speed", title: "Max Single-User Speed", subtitle: "Fastest 1-stream latency (MTP + CUDA graphs)", hint: "mode: single · b=1 · bf16 KV" },
-  { id: "balanced", title: "Multi-User Balanced", subtitle: "Concurrent coding + API clients with TriKV", hint: "mode: tri · b=8 · budget 1024" },
-  { id: "throughput", title: "Max Batch Throughput", subtitle: "High aggregate tok/s across concurrent slots", hint: "mode: tri · b=16..32" },
-  { id: "lossless", title: "Lossless Exact Batch", subtitle: "Boxed fp16/int8 paged KV without eviction", hint: "mode: boxed · exact KV" },
+  { id: "speed", title: "Max Single-User Speed", subtitle: "Fastest 1-stream latency (MTP + CUDA graphs + Prefix)", hint: "mode: single · b=1 · all speed levers" },
+  { id: "balanced", title: "Multi-User Balanced", subtitle: "Concurrent coding + API clients with TriKV", hint: "mode: tri · b=16 · budget 4096" },
+  { id: "throughput", title: "Max Batch Throughput", subtitle: "High aggregate tok/s across concurrent slots", hint: "mode: tri · b=16..64" },
+  { id: "lossless", title: "Lossless Exact Batch", subtitle: "Boxed INT4/INT8 paged KV without eviction", hint: "mode: boxed · exact CPU/GPU KV" },
 ];
+
+const DRAFT_LABELS: Record<string, string> = {
+  auto: "auto (Model Best)",
+  adaptive: "adaptive (EMA Hysteresis)",
+  mtp: "mtp (Fixed Depth MTP)",
+  dspark: "dspark (1-Layer Fixed)",
+  assistant: "assistant (Q8 Assistant)",
+  tree: "tree (Tree Verification)",
+  int4: "int4 (Self-Spec <=8K)",
+  none: "none (Target Only / Lookup)",
+};
+
+const WEIGHT_LABELS: Record<string, string> = {
+  auto: "auto (Recommended)",
+  nvfp4_fp8: "nvfp4_fp8 (NVFP4 Experts + FP8 Dense · Fastest)",
+  nvfp4_bf16: "nvfp4_bf16 (NVFP4 Experts + BF16 Dense · Max Precision)",
+  nvfp4_mxfp8: "nvfp4_mxfp8 (Native Blackwell NVFP4/MXFP8)",
+  q4_0: "q4_0 (GGUF Q4_0 MoE)",
+  q2_0: "q2_0 (GGUF Q2_0/PTQ1_0 Ternary)",
+  q8: "q8 (On-the-Fly W8A16 Quantization)",
+  native: "native (Original Checkpoint Dtype)",
+};
 
 export function ModelsView({
   apiKey,
@@ -53,13 +91,18 @@ export function ModelsView({
     resolveTokenPreset(globalSettings.defaultContextPreset, globalSettings.unlimitedCeiling)
   );
   const [headroom, setHeadroom] = useState<string>("comfortable");
-  const [expertMode, setExpertMode] = useState<boolean>(false);
-  const [expertConfig, setExpertConfig] = useState<Partial<PlanConfig>>({});
+  const [leverOverrides, setLeverOverrides] = useState<Partial<PlanConfig>>({});
   const [planData, setPlanData] = useState<PlanResponse | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [presetName, setPresetName] = useState<string>("");
   const [bannerNote, setBannerNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (status?.state === "ready" || status?.state === "error" || status?.state === "idle") {
+      setBannerNote(null);
+    }
+  }, [status?.state]);
 
   useEffect(() => {
     if (!selectedModel) {
@@ -71,7 +114,8 @@ export function ModelsView({
     }
   }, [models, status?.model_id, selectedModel]);
 
-  const expertKey = expertMode ? JSON.stringify(expertConfig) : "";
+  const overridesKey = JSON.stringify(leverOverrides);
+  const hasOverrides = Object.keys(leverOverrides).length > 0;
 
   useEffect(() => {
     if (!selectedModel) return;
@@ -88,8 +132,8 @@ export function ModelsView({
       context: contextLen,
       headroom,
     };
-    if (expertMode && Object.keys(expertConfig).length > 0) {
-      reqPayload.config = expertConfig;
+    if (Object.keys(leverOverrides).length > 0) {
+      reqPayload.config = leverOverrides;
     }
     api
       .fetchPlan(apiKey, reqPayload)
@@ -107,12 +151,25 @@ export function ModelsView({
     return () => {
       cancelled = true;
     };
-  }, [apiKey, selectedModel, goal, contextLen, headroom, expertMode, expertKey]);
+  }, [apiKey, selectedModel, goal, contextLen, headroom, overridesKey]);
 
   const effectiveCfg = useMemo<PlanConfig | null>(() => {
     if (!planData) return null;
-    return expertMode ? { ...planData.config, ...expertConfig } : planData.config;
-  }, [planData, expertMode, expertConfig]);
+    return { ...planData.config, ...leverOverrides };
+  }, [planData, leverOverrides]);
+
+  const setLever = <K extends keyof PlanConfig>(key: K, val: PlanConfig[K]) => {
+    setLeverOverrides((prev) => ({ ...prev, [key]: val }));
+  };
+
+  const handleApplyOptimal = () => {
+    const opt = planData?.plan.optimal_profile ?? planData?.recommended.optimal_profile;
+    setGoal("speed");
+    setLeverOverrides({});
+    if (opt?.config?.max_context) {
+      setContextLen(opt.config.max_context);
+    }
+  };
 
   const handleLoadModel = async () => {
     if (!selectedModel || !effectiveCfg) return;
@@ -128,7 +185,14 @@ export function ModelsView({
         max_context: effectiveCfg.max_context,
         weights: effectiveCfg.weights,
         draft: effectiveCfg.draft,
+        k: effectiveCfg.k,
+        draft_window: effectiveCfg.draft_window,
         vram_ceiling_gb: effectiveCfg.vram_ceiling_gb,
+        cuda_graphs: effectiveCfg.cuda_graphs,
+        warmup: effectiveCfg.warmup,
+        prefix_cache: effectiveCfg.prefix_cache,
+        prompt_lookup: effectiveCfg.prompt_lookup,
+        adaptive_k: effectiveCfg.adaptive_k,
       });
       await onRefreshStatus();
       setBannerNote(
@@ -189,12 +253,21 @@ export function ModelsView({
 
   const hw = planData?.hardware ?? status?.hardware;
   const mem = planData?.plan.memory;
+  const optimalProfile = planData?.plan.optimal_profile ?? planData?.recommended.optimal_profile;
+  const supported = planData?.plan.supported_levers;
+  const modelFamily = planData?.model.family || "model";
   const totalVram = mem?.vram_total_gb || hw?.vram_total_gb || 32;
   const wPct = mem ? Math.min(100, (mem.weights_vram_gb / totalVram) * 100) : 0;
   const dPct = mem ? Math.min(100 - wPct, (mem.drafter_vram_gb / totalVram) * 100) : 0;
   const kPct = mem ? Math.min(100 - wPct - dPct, (mem.kv_vram_gb / totalVram) * 100) : 0;
   const oPct = mem ? Math.min(100 - wPct - dPct - kPct, (mem.overhead_vram_gb / totalVram) * 100) : 0;
   const ceilPct = mem ? Math.min(99, (mem.vram_ceiling_gb / totalVram) * 100) : 90;
+
+  const kMax = supported?.k_max ?? 4;
+  const kOptions = Array.from({ length: kMax + 1 }, (_, i) => ({
+    value: String(i),
+    label: i === 0 ? "0 (Off · Target Only)" : `k = ${i}${i === (optimalProfile?.config?.k ?? -1) ? " (Optimal)" : ""}`,
+  }));
 
   return (
     <VStack gap={8}>
@@ -203,7 +276,7 @@ export function ModelsView({
           <VStack gap={2}>
             <Heading level={2}>Models & Intelligent Setup</Heading>
             <Text color="secondary">
-              Pick a local checkpoint and workload goal — Radan computes exact weights, drafter, KV cache, and CUDA fit live.
+              Basalt hardware-native kernels + Strata tiered caching — apply each model&apos;s optimal recipe or dial every engine lever individually.
             </Text>
           </VStack>
           <HStack gap={3}>
@@ -221,7 +294,17 @@ export function ModelsView({
         </HStack>
       </div>
 
-      {bannerNote ? <Banner status="success" title={bannerNote} /> : null}
+      {bannerNote && status?.state === "loading" ? <Banner status="success" title={bannerNote} /> : null}
+      {status?.state === "error" && status?.error ? (
+        <Banner
+          status="error"
+          title={`Model load failed (${status.model_id || "unknown"})`}
+          description={status.error}
+          endContent={
+            <Button label="Dismiss" size="sm" variant="secondary" onClick={() => void handleUnload()} />
+          }
+        />
+      ) : null}
       {status?.state === "loading" ? (
         <Banner
           status="info"
@@ -233,7 +316,10 @@ export function ModelsView({
             </VStack>
           }
           endContent={
-            <Button label="Open Chat While Loading" variant="secondary" size="sm" onClick={onOpenChat} />
+            <HStack gap={2}>
+              <Button label="Open Chat While Loading" variant="secondary" size="sm" onClick={onOpenChat} />
+              <Button label="Cancel Load" variant="destructive" size="sm" onClick={() => void handleUnload()} />
+            </HStack>
           }
         />
       ) : null}
@@ -249,13 +335,13 @@ export function ModelsView({
             <Badge variant="neutral" label={`System RAM ${hw ? hw.ram_available_gb.toFixed(1) : "?"} / ${hw ? hw.ram_total_gb.toFixed(0) : "?"} GB free`} />
             <Badge variant="neutral" label={`${hw?.cpu_cores ?? "?"} CPU cores`} />
           </HStack>
-          <HStack gap={3} align="center">
+          <HStack gap={3} align="center" style={{ flexWrap: "wrap" }}>
             <StatusDot
               variant={status?.state === "ready" ? "success" : status?.state === "loading" ? "warning" : "neutral"}
               label={status?.state || "idle"}
               isPulsing={status?.state === "loading"}
             />
-            <Text type="label">
+            <Text type="label" style={{ wordBreak: "break-word" }}>
               {status?.model_id ? `Loaded: ${status.model_id} (${status.mode})` : "No model loaded"}
             </Text>
           </HStack>
@@ -277,7 +363,12 @@ export function ModelsView({
                 label={m.id}
                 isSelected={selectedModel === m.id}
                 onChange={(sel) => {
-                  if (sel) setSelectedModel(m.id);
+                  if (sel) {
+                    setSelectedModel(m.id);
+                    setLeverOverrides({});
+                    setBannerNote(null);
+                    setPlanError(null);
+                  }
                 }}
                 padding={5}
               >
@@ -293,7 +384,7 @@ export function ModelsView({
                     <Badge variant="info" label={m.format.toUpperCase()} />
                     <Badge variant="neutral" label={m.family} />
                     {m.has_mtp ? <Badge variant="purple" label="MTP" /> : null}
-                    {m.supports_batched ? <Badge variant="teal" label="Batched" /> : null}
+                    {m.supports_batched && m.size_gb <= 45 ? <Badge variant="teal" label="Batched" /> : null}
                   </HStack>
                 </VStack>
               </SelectableCard>
@@ -301,6 +392,37 @@ export function ModelsView({
           })}
         </div>
       </VStack>
+
+      {/* Per-Model Independent Optimal Profile Card */}
+      {optimalProfile ? (
+        <Card padding={6} elevation="low">
+          <VStack gap={4}>
+            <HStack justify="between" align="center" style={{ flexWrap: "wrap", gap: 12 }}>
+              <HStack gap={2} align="center" style={{ flexWrap: "wrap" }}>
+                <Sparkles size={18} />
+                <Heading level={4}>{optimalProfile.title}</Heading>
+                <Badge
+                  variant={planData?.plan.fit.level === "exceeds" ? "yellow" : "green"}
+                  label={optimalProfile.benchmark_range}
+                />
+              </HStack>
+              <Button
+                label="Apply Best Setup"
+                variant="primary"
+                size="sm"
+                icon={<Zap size={14} />}
+                onClick={handleApplyOptimal}
+              />
+            </HStack>
+            <Text color="secondary">{optimalProfile.rationale}</Text>
+            <HStack gap={2} style={{ flexWrap: "wrap" }}>
+              {optimalProfile.philosophy_tags.map((tag) => (
+                <Badge key={tag} variant="info" label={tag} />
+              ))}
+            </HStack>
+          </VStack>
+        </Card>
+      ) : null}
 
       {/* Intelligent Goal Selector */}
       <VStack gap={4}>
@@ -315,7 +437,10 @@ export function ModelsView({
               label={g.title}
               isSelected={goal === g.id}
               onChange={(sel) => {
-                if (sel) setGoal(g.id);
+                if (sel) {
+                  setGoal(g.id);
+                  setLeverOverrides({});
+                }
               }}
               padding={5}
             >
@@ -336,14 +461,14 @@ export function ModelsView({
         </div>
       </VStack>
 
-      {/* Context & Headroom */}
+      {/* Step 3: Runtime Envelope & Engine Levers Control Deck */}
       <VStack gap={4}>
         <VStack gap={1}>
-          <span className="radan-step-label">Step 3 · Context & Headroom</span>
-          <Heading level={4}>Runtime Envelope & Overrides</Heading>
+          <span className="radan-step-label">Step 3 · Context, Headroom & Engine Levers</span>
+          <Heading level={4}>Runtime Envelope & Speed Control Deck</Heading>
         </VStack>
         <Card padding={6} elevation="low">
-          <VStack gap={5}>
+          <VStack gap={6}>
             <div className="radan-grid-2">
               <VStack gap={3}>
                 <Text weight="semibold">Context Window</Text>
@@ -370,93 +495,190 @@ export function ModelsView({
 
               <VStack gap={3}>
                 <Text weight="semibold">PC Headroom</Text>
-                <SegmentedControl label="PC Headroom" value={headroom} onChange={(val) => setHeadroom(val)} size="sm">
-                  <SegmentedControlItem value="dedicated" label="Dedicated (~94%)" />
-                  <SegmentedControlItem value="comfortable" label="Comfortable (~87%)" />
-                  <SegmentedControlItem value="light" label="Light (~75%)" />
-                </SegmentedControl>
+                <div className="radan-scroll-x">
+                  <SegmentedControl label="PC Headroom" value={headroom} onChange={(val) => setHeadroom(val)} size="sm">
+                    <SegmentedControlItem value="dedicated" label="Dedicated (~94%)" />
+                    <SegmentedControlItem value="comfortable" label="Comfortable (~87%)" />
+                    <SegmentedControlItem value="light" label="Light (~75%)" />
+                  </SegmentedControl>
+                </div>
               </VStack>
             </div>
 
             <div className="radan-divider" />
 
-            <HStack justify="between" align="center" style={{ flexWrap: "wrap", gap: 12 }}>
-              <Switch
-                label="Expert Mode (override mode, batch size, TriKV budget, KV dtype, weights)"
-                value={expertMode}
-                onChange={(checked) => {
-                  if (checked && planData) setExpertConfig(planData.config);
-                  setExpertMode(checked);
-                }}
-                size="sm"
-              />
-              {planData?.recommended.reasons.length ? (
-                <Text type="supporting" color="secondary">
-                  {planData.recommended.reasons[0]}
-                </Text>
-              ) : null}
-            </HStack>
+            {effectiveCfg ? (
+              <VStack gap={5}>
+                <HStack justify="between" align="center" style={{ flexWrap: "wrap", gap: 12 }}>
+                  <HStack gap={2} align="center" style={{ flexWrap: "wrap" }}>
+                    <SlidersHorizontal size={17} />
+                    <Heading level={4}>Engine Levers Control Deck</Heading>
+                    {hasOverrides ? (
+                      <Badge variant="purple" label="Custom Overrides Active" />
+                    ) : (
+                      <Badge variant="green" label="Model Best Active" />
+                    )}
+                  </HStack>
+                  {hasOverrides ? (
+                    <Button
+                      label="Reset Levers to Model Best"
+                      variant="secondary"
+                      size="sm"
+                      icon={<RotateCcw size={14} />}
+                      onClick={() => setLeverOverrides({})}
+                    />
+                  ) : null}
+                </HStack>
 
-            {expertMode && effectiveCfg ? (
-              <Card padding={5} variant="muted">
-              <div className="radan-grid-2">
-                <Selector
-                  label="Serving Mode"
-                  options={[
-                    { value: "single", label: "single (MTP + CUDA Graphs)" },
-                    { value: "tri", label: "tri (TriAttention Evicting KV)" },
-                    { value: "boxed", label: "boxed (Lossless Exact KV)" },
-                  ]}
-                  value={effectiveCfg.mode}
-                  onChange={(val) => setExpertConfig({ ...effectiveCfg, mode: (val as ServingMode) || "single" })}
-                />
-                <TextInput
-                  label="Batch Size"
-                  value={String(effectiveCfg.batch_size)}
-                  onChange={(val) =>
-                    setExpertConfig({ ...effectiveCfg, batch_size: Math.max(1, Number.parseInt(val, 10) || 1) })
-                  }
-                />
-                <TextInput
-                  label="TriKV Budget (tokens)"
-                  value={String(effectiveCfg.tri_budget)}
-                  onChange={(val) =>
-                    setExpertConfig({ ...effectiveCfg, tri_budget: Math.max(128, Number.parseInt(val, 10) || 1024) })
-                  }
-                />
-                <Selector
-                  label="KV Mode"
-                  options={[
-                    { value: "auto", label: "auto" },
-                    { value: "bf16", label: "bf16" },
-                    { value: "fp16", label: "fp16" },
-                    { value: "int8", label: "int8" },
-                  ]}
-                  value={effectiveCfg.kv_mode}
-                  onChange={(val) => setExpertConfig({ ...effectiveCfg, kv_mode: val || "auto" })}
-                />
-                <Selector
-                  label="Draft Mode"
-                  options={[
-                    { value: "auto", label: "auto (use MTP when single)" },
-                    { value: "none", label: "none" },
-                  ]}
-                  value={effectiveCfg.draft}
-                  onChange={(val) => setExpertConfig({ ...effectiveCfg, draft: val || "auto" })}
-                />
-                <Selector
-                  label="Weight Quant"
-                  options={[
-                    { value: "auto", label: "auto" },
-                    { value: "q4", label: "q4" },
-                    { value: "fp8", label: "fp8" },
-                    { value: "bf16", label: "bf16" },
-                  ]}
-                  value={effectiveCfg.weights}
-                  onChange={(val) => setExpertConfig({ ...effectiveCfg, weights: val || "auto" })}
-                />
-              </div>
-              </Card>
+                {/* Individual Boolean Levers (Basalt + Strata Switches) */}
+                <Card padding={5} variant="muted">
+                  <VStack gap={4}>
+                    <Text weight="semibold">Acceleration & Cache Levers (Toggle Independently)</Text>
+                    <div className="radan-grid-2">
+                      <Switch
+                        label="CUDA Graphs"
+                        description="Replay pre-captured step/verify GPU graphs with zero Python dispatch overhead."
+                        value={Boolean(effectiveCfg.cuda_graphs)}
+                        isDisabled={supported ? !supported.supports_cuda_graphs : false}
+                        disabledMessage={`CUDA graphs unavailable for ${modelFamily}.`}
+                        onChange={(checked) => setLever("cuda_graphs", checked)}
+                        size="sm"
+                      />
+                      <Switch
+                        label="Load-Time Graph Warmup"
+                        description="Pre-compile Triton & capture graphs at load time so prompt #1 hits peak speed."
+                        value={Boolean(effectiveCfg.warmup)}
+                        isDisabled={supported ? !supported.supports_warmup : false}
+                        disabledMessage={`Graph warmup at load time is used by qwen4_moe (not needed for ${modelFamily}).`}
+                        onChange={(checked) => setLever("warmup", checked)}
+                        size="sm"
+                      />
+                      <Switch
+                        label="Prefix KV & Recurrent Cache"
+                        description="Strata-style multi-turn KV + DeltaNet/indexer state reuse to eliminate repeat prefill."
+                        value={Boolean(effectiveCfg.prefix_cache)}
+                        isDisabled={supported ? !supported.supports_prefix_cache : false}
+                        disabledMessage={`Prefix KV/Recurrent caching is implemented for qwen4_moe (N/A for ${modelFamily}).`}
+                        onChange={(checked) => setLever("prefix_cache", checked)}
+                        size="sm"
+                      />
+                      <Switch
+                        label="Prompt N-Gram Lookup"
+                        description="Basalt-style <5 us CPU n-gram proposer over context + output into exact target verify."
+                        value={Boolean(effectiveCfg.prompt_lookup)}
+                        isDisabled={supported ? !supported.supports_prompt_lookup : false}
+                        disabledMessage={`Prompt N-Gram Lookup verification requires Qwen4 verify runner (N/A for ${modelFamily}).`}
+                        onChange={(checked) => setLever("prompt_lookup", checked)}
+                        size="sm"
+                      />
+                      <Switch
+                        label="Adaptive Speculation Depth"
+                        description="Dynamically modulates k via acceptance EMA & resets via periodic probes."
+                        value={Boolean(effectiveCfg.adaptive_k)}
+                        isDisabled={supported ? !supported.supports_adaptive_k : false}
+                        disabledMessage={`No adaptive speculative drafter configured for ${modelFamily}.`}
+                        onChange={(checked) => setLever("adaptive_k", checked)}
+                        size="sm"
+                      />
+                    </div>
+                  </VStack>
+                </Card>
+
+                {/* Precision, Speculation & Batch Dials */}
+                <div className="radan-grid-2">
+                  <Selector
+                    label="Speculative Drafter"
+                    options={(supported?.draft_options || ["auto", "none"]).map((d) => ({
+                      value: d,
+                      label: DRAFT_LABELS[d] || d,
+                    }))}
+                    value={effectiveCfg.draft}
+                    onChange={(val) => setLever("draft", val || "auto")}
+                  />
+                  <Selector
+                    label="Draft Depth (k tokens / step)"
+                    options={kOptions}
+                    value={String(effectiveCfg.k ?? 0)}
+                    isDisabled={kMax === 0}
+                    onChange={(val) => setLever("k", Math.max(0, Number.parseInt(val || "0", 10) || 0))}
+                  />
+                  <Selector
+                    label="KV Cache Precision"
+                    options={(supported?.kv_options || ["auto", "bf16", "int8", "int4"]).map((kv) => ({
+                      value: kv,
+                      label:
+                        kv === "auto"
+                          ? "auto (Context-Aware)"
+                          : kv === "bf16"
+                          ? "bf16 (Exact Full Precision)"
+                          : kv === "int8"
+                          ? "int8 (Q8_0 Block-Scaled)"
+                          : "int4 (Hadamard-Rotated TurboQuant)",
+                    }))}
+                    value={effectiveCfg.kv_mode}
+                    onChange={(val) => setLever("kv_mode", val || "auto")}
+                  />
+                  <Selector
+                    label="Weights & Dense Quantization"
+                    options={(supported?.weight_options || ["auto"]).map((w) => ({
+                      value: w,
+                      label: WEIGHT_LABELS[w] || w,
+                    }))}
+                    value={effectiveCfg.weights}
+                    onChange={(val) => setLever("weights", val || "auto")}
+                  />
+                  <Selector
+                    label="Sparse Draft KV Window"
+                    options={[
+                      { value: "auto", label: "Auto (0 <16K, 2048 >=16K)" },
+                      { value: "0", label: "Full Drafter Context (0)" },
+                      { value: "1024", label: "1024 tokens + 64 sink" },
+                      { value: "2048", label: "2048 tokens + 64 sink" },
+                      { value: "4096", label: "4096 tokens + 64 sink" },
+                    ]}
+                    value={effectiveCfg.draft_window === null || effectiveCfg.draft_window === undefined ? "auto" : String(effectiveCfg.draft_window)}
+                    isDisabled={supported ? !supported.supports_draft_window : false}
+                    onChange={(val) =>
+                      setLever("draft_window", val === "auto" || !val ? null : Number.parseInt(val, 10) || 0)
+                    }
+                  />
+                  <Selector
+                    label="Serving Mode"
+                    options={(supported?.modes || ["single"]).map((m) => ({
+                      value: m,
+                      label:
+                        m === "single"
+                          ? "single (Max Single-User Latency)"
+                          : m === "tri"
+                          ? "tri (TriAttention Evicting Batch KV)"
+                          : "boxed (Lossless Exact CPU+GPU KV)",
+                    }))}
+                    value={effectiveCfg.mode}
+                    onChange={(val) => {
+                      const nextMode = (val as ServingMode) || "single";
+                      setLeverOverrides((prev) => ({
+                        ...prev,
+                        mode: nextMode,
+                        batch_size: nextMode === "single" ? 1 : prev.batch_size && prev.batch_size > 1 ? prev.batch_size : 16,
+                      }));
+                    }}
+                  />
+                  {effectiveCfg.mode !== "single" ? (
+                    <>
+                      <TextInput
+                        label="Batch Size (Concurrent Slots)"
+                        value={String(effectiveCfg.batch_size)}
+                        onChange={(val) => setLever("batch_size", Math.max(1, Number.parseInt(val, 10) || 1))}
+                      />
+                      <TextInput
+                        label="TriKV Budget (tokens)"
+                        value={String(effectiveCfg.tri_budget)}
+                        onChange={(val) => setLever("tri_budget", Math.max(256, Number.parseInt(val, 10) || 4096))}
+                      />
+                    </>
+                  ) : null}
+                </div>
+              </VStack>
             ) : null}
           </VStack>
         </Card>
@@ -531,10 +753,9 @@ export function ModelsView({
                       label="Apply Recommended Fix"
                       size="sm"
                       variant="secondary"
-                      onClick={() => {
-                        setExpertMode(true);
-                        setExpertConfig({ ...effectiveCfg, ...planData.plan.fit.recommended_fix });
-                      }}
+                      onClick={() =>
+                        setLeverOverrides((prev) => ({ ...prev, ...planData.plan.fit.recommended_fix }))
+                      }
                     />
                   ) : undefined
                 }
@@ -542,37 +763,54 @@ export function ModelsView({
 
               <div className="radan-divider" />
 
+              <Text type="supporting" color="secondary">
+                {`Target: ${selectedModel} · mode: ${effectiveCfg.mode} · batch: ${effectiveCfg.batch_size} · ctx: ${Math.round(effectiveCfg.max_context / 1024)}K · kv: ${effectiveCfg.kv_mode} · draft: ${effectiveCfg.draft} (k=${effectiveCfg.k}) · graphs: ${effectiveCfg.cuda_graphs ? "ON" : "OFF"} · prefix: ${effectiveCfg.prefix_cache ? "ON" : "OFF"} · lookup: ${effectiveCfg.prompt_lookup ? "ON" : "OFF"}`}
+              </Text>
+
               <HStack gap={4} justify="between" style={{ flexWrap: "wrap", paddingTop: 4 }}>
                 <HStack gap={3} style={{ flexWrap: "wrap" }}>
                   <Button
-                    label={actionBusy || (status?.state === "ready" ? "Hot-Swap / Load Config" : "Start Serving Model")}
+                    label={
+                      actionBusy ||
+                      (status?.state === "loading"
+                        ? `Loading ${status.model_id || "model"}...`
+                        : status?.state === "ready"
+                        ? "Hot-Swap / Load Config"
+                        : "Start Serving Model")
+                    }
                     variant="primary"
                     icon={<Play size={14} />}
-                    isLoading={Boolean(actionBusy)}
-                    isDisabled={!selectedModel || Boolean(actionBusy)}
+                    isLoading={Boolean(actionBusy) || status?.state === "loading"}
+                    isDisabled={!selectedModel || Boolean(actionBusy) || status?.state === "loading"}
                     onClick={() => void handleLoadModel()}
                   />
                   {status?.state === "ready" ? (
-                    <>
-                      <Button
-                        label="Quick Benchmark (24t)"
-                        variant="secondary"
-                        icon={<Gauge size={14} />}
-                        isDisabled={Boolean(actionBusy)}
-                        onClick={() => void handleQuickBench()}
-                      />
-                      <Button
-                        label="Unload"
-                        variant="destructive"
-                        icon={<Square size={14} />}
-                        isDisabled={Boolean(actionBusy)}
-                        onClick={() => void handleUnload()}
-                      />
-                    </>
+                    <Button
+                      label="Quick Benchmark (24t)"
+                      variant="secondary"
+                      icon={<Gauge size={14} />}
+                      isDisabled={Boolean(actionBusy)}
+                      onClick={() => void handleQuickBench()}
+                    />
+                  ) : null}
+                  {status?.state === "ready" || status?.state === "loading" || status?.state === "error" ? (
+                    <Button
+                      label={
+                        status?.state === "loading"
+                          ? "Cancel Load"
+                          : status?.state === "error"
+                          ? "Clear Error"
+                          : "Unload Model"
+                      }
+                      variant="destructive"
+                      icon={<Square size={14} />}
+                      isDisabled={Boolean(actionBusy)}
+                      onClick={() => void handleUnload()}
+                    />
                   ) : null}
                 </HStack>
 
-                <HStack gap={2} align="center">
+                <HStack gap={2} align="center" style={{ flexWrap: "wrap", maxWidth: "100%" }}>
                   <TextInput
                     label="Profile Name"
                     isLabelHidden
@@ -633,8 +871,7 @@ export function ModelsView({
                       setSelectedModel(p.model_id);
                       setGoal((p.goal as GoalId) || "speed");
                       setContextLen(p.config.max_context);
-                      setExpertMode(true);
-                      setExpertConfig(p.config);
+                      setLeverOverrides(p.config);
                     }}
                   />
                 </VStack>
