@@ -559,6 +559,50 @@ def test_prefix_cache_and_prompt_lookup_zero_mismatch():
     assert res_nomtp_lkp["tokens"] == res_nomtp_lkp_eg["tokens"], "Target-only Prompt N-Gram Lookup deviated from eager!"
 
 
+def test_sparse_graph_cache_evicts_stale_caps():
+    from types import SimpleNamespace
+    from radan_engine.qwen4_decode import Qwen4MTPHead, Qwen4MTPSpecRunner
+
+    dummy_dec = SimpleNamespace(dev=torch.device("cpu"))
+
+    head = Qwen4MTPHead.__new__(Qwen4MTPHead)
+    head.dec = dummy_dec
+    head._d_graphs = {
+        (1, False, False, 512): "dense_step",
+        (2, 0, False, 512): "dense_t2",
+        (2, 0, True, 1024): "sparse_old_t2",
+        (1, True, True, 1024): "sparse_old_t1",
+        (2, 0, True, 2048): "sparse_cur_t2",
+    }
+    head._evict_stale_sparse_graphs(2048)
+    assert (2, 0, False, 512) in head._d_graphs
+    assert (1, False, False, 512) in head._d_graphs
+    assert (2, 0, True, 2048) in head._d_graphs
+    assert (2, 0, True, 1024) not in head._d_graphs
+    assert (1, True, True, 1024) not in head._d_graphs
+
+    runner = Qwen4MTPSpecRunner.__new__(Qwen4MTPSpecRunner)
+    runner.dec = dummy_dec
+    runner._v_graphs = {
+        (2, 0, False, 512): "v_dense",
+        (3, 1, True, 1024): "v_old",
+        (3, 1, True, 2048): "v_cur",
+    }
+    runner._s_graphs = {
+        (False, False, 0): "s_dense",
+        (True, True, 1024): "s_old",
+        (True, True, 2048): "s_cur",
+    }
+    runner._evict_stale_sparse_graphs(2048)
+    assert (2, 0, False, 512) in runner._v_graphs
+    assert (3, 1, True, 2048) in runner._v_graphs
+    assert (3, 1, True, 1024) not in runner._v_graphs
+    assert (False, False, 0) in runner._s_graphs
+    assert (True, True, 2048) in runner._s_graphs
+    assert (True, True, 1024) not in runner._s_graphs
+
+
+
 
 
 

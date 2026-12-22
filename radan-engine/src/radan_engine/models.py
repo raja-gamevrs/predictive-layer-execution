@@ -25,14 +25,19 @@ class ModelEntry:
     supports_batched: bool = False
     assistant_path: str | None = None
     recommended_modes: list[str] = field(default_factory=lambda: ["single"])
+    shards: int = 1
+    missing_shards: int = 0
+    has_tokenizer: bool = True
+    scan_notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
-def _dir_weights_size(d: Path) -> tuple[bool, int]:
+def _dir_weights_size(d: Path) -> tuple[bool, int, int]:
     has_weights = False
     total = 0
+    shard_count = 0
     try:
         with os.scandir(d) as it:
             for entry in it:
@@ -42,9 +47,18 @@ def _dir_weights_size(d: Path) -> tuple[bool, int]:
                 if low.endswith(".safetensors") or low.endswith(".bin"):
                     has_weights = True
                     total += entry.stat().st_size
+                    if "index.json" not in low:
+                        shard_count += 1
     except OSError:
-        return False, 0
-    return has_weights, total
+        return False, 0, 0
+    return has_weights, total, max(1, shard_count) if has_weights else 0
+
+
+def _dir_has_tokenizer(d: Path) -> bool:
+    for sub in (d, d / "tokenizer-compat"):
+        if (sub / "tokenizer.json").is_file() or (sub / "tokenizer_config.json").is_file() or (sub / "tekken.json").is_file():
+            return True
+    return False
 
 
 def _make_model_id(rel_parent: Path, name: str, used: set[str]) -> str:
@@ -66,7 +80,7 @@ def _make_model_id(rel_parent: Path, name: str, used: set[str]) -> str:
 
 
 def _inspect_hf_dir(d: Path, root: Path, used_ids: set[str]) -> ModelEntry | None:
-    has_weights, total_bytes = _dir_weights_size(d)
+    has_weights, total_bytes, shard_count = _dir_weights_size(d)
     if not has_weights:
         return None
     try:
@@ -74,7 +88,9 @@ def _inspect_hf_dir(d: Path, root: Path, used_ids: set[str]) -> ModelEntry | Non
     except Exception:
         return None
 
-    if _is_modelopt_nvfp4(cfg, d):
+    if family == "mistral5":
+        fmt = "mxfp4_mxfp8"
+    elif _is_modelopt_nvfp4(cfg, d):
         fmt = "nvfp4"
     elif _is_packed(cfg):
         fmt = "packed_int4"
@@ -84,9 +100,19 @@ def _inspect_hf_dir(d: Path, root: Path, used_ids: set[str]) -> ModelEntry | Non
     tc = cfg.get("text_config", cfg)
     has_mtp = bool(
         int(tc.get("mtp_num_hidden_layers", 0)) > 0
+        or bool(cfg.get("mtp"))
         or (d / "mtp.safetensors").exists()
         or (d / "model_mtp.safetensors").exists()
     )
+    size_gb = round(total_bytes / float(1024 ** 3), 2)
+    has_tok = _dir_has_tokenizer(d)
+    notes: list[str] = []
+    if family == "mistral5":
+        notes.append("Tiered RTX 5090 VRAM + 64 GB System RAM expert caching (MXFP4 routed experts + MXFP8 dense + MTP-3).")
+    elif size_gb > 45.0:
+        notes.append(f"Large {size_gb:.1f} GB checkpoint exceeds a single 32 GB GPU.")
+    if not has_tok:
+        notes.append("Tokenizer files missing in directory.")
     supports_batched = family == "qwen4_moe"
     rec = ["single", "tri", "boxed"] if supports_batched else ["single"]
     try:
@@ -101,28 +127,38 @@ def _inspect_hf_dir(d: Path, root: Path, used_ids: set[str]) -> ModelEntry | Non
         path=str(d),
         family=family,
         format=fmt,
-        size_gb=round(total_bytes / float(1024 ** 3), 2),
+        size_gb=size_gb,
         has_mtp=has_mtp,
         supports_batched=supports_batched,
         recommended_modes=rec,
+        shards=shard_count,
+        missing_shards=0,
+        has_tokenizer=has_tok,
+        scan_notes=notes,
     )
 
 
 def _inspect_gguf_file(f: Path, root: Path, used_ids: set[str]) -> ModelEntry | None:
     m = _SHARD_RE.match(f.name)
+    expected_shards = 1
+    found_shards = 1
     if m:
         prefix, shard_idx, shard_total = m.group(1), m.group(2), m.group(3)
         if shard_idx != "00001":
             return None
         clean_name = prefix
+        expected_shards = max(1, int(shard_total))
         total_bytes = 0
+        found_shards = 0
         try:
             for sib in f.parent.iterdir():
                 sm = _SHARD_RE.match(sib.name)
                 if sm and sm.group(1) == prefix and sm.group(3) == shard_total:
                     total_bytes += sib.stat().st_size
+                    found_shards += 1
         except OSError:
             total_bytes = f.stat().st_size
+            found_shards = 1
     else:
         clean_name = f.stem
         try:
@@ -139,6 +175,18 @@ def _inspect_gguf_file(f: Path, root: Path, used_ids: set[str]) -> ModelEntry | 
         int(meta.get("qwen4exp.nextn_predict_layers", 0)) > 0
         or int(meta.get("qwen35.nextn_predict_layers", 0)) > 0
     )
+    missing_shards = max(0, expected_shards - found_shards)
+    size_gb = round(total_bytes / float(1024 ** 3), 2)
+    has_tok = _dir_has_tokenizer(f.parent) or (
+        family == "qwen4_moe" and _dir_has_tokenizer(Path(r"G:\models\RadixArk\Qwen4-35B-A3B-NVFP4"))
+    ) or bool(meta.get("tokenizer.ggml.tokens"))
+    notes: list[str] = []
+    if missing_shards > 0:
+        notes.append(f"Incomplete GGUF split: missing {missing_shards} of {expected_shards} shards.")
+    if size_gb > 45.0:
+        notes.append(f"Large {size_gb:.1f} GB checkpoint exceeds a single 32 GB GPU.")
+    if not has_tok:
+        notes.append("No companion tokenizer found; provide tokenizer_path when loading.")
     supports_batched = family == "qwen4_moe"
     rec = ["single", "tri", "boxed"] if supports_batched else ["single"]
     try:
@@ -152,10 +200,14 @@ def _inspect_gguf_file(f: Path, root: Path, used_ids: set[str]) -> ModelEntry | 
         path=str(f),
         family=family,
         format="gguf",
-        size_gb=round(total_bytes / float(1024 ** 3), 2),
+        size_gb=size_gb,
         has_mtp=has_mtp,
         supports_batched=supports_batched,
         recommended_modes=rec,
+        shards=expected_shards,
+        missing_shards=missing_shards,
+        has_tokenizer=has_tok,
+        scan_notes=notes,
     )
 
 
@@ -163,7 +215,7 @@ def _pair_assistants(entries: list[ModelEntry], assistants: list[Path]):
     if not assistants:
         return
     for ent in entries:
-        if ent.family != "gemma4_moe":
+        if ent.family not in ("gemma4_moe", "muse_glimmer"):
             continue
         ent_p = Path(ent.path)
         best: Path | None = None
@@ -171,7 +223,7 @@ def _pair_assistants(entries: list[ModelEntry], assistants: list[Path]):
             prefix = asst.name[:-len("-assistant")].lower()
             prefix_core = prefix.replace("-it", "")
             cand_text = f"{ent.name} {ent_p.parent.name}".lower()
-            if prefix_core in cand_text or ("26b" in prefix_core and "26b" in cand_text):
+            if prefix_core in cand_text or ("26b" in prefix_core and "26b" in cand_text and ent.family == "gemma4_moe"):
                 if asst.parent == ent_p.parent or asst.parent == ent_p.parent.parent:
                     best = asst
                     break
@@ -202,9 +254,10 @@ def scan_models(root_dir: str | Path, max_depth: int = 4) -> list[ModelEntry]:
         if depth > max_depth:
             return
         cfg = cur / "config.json"
-        if cfg.is_file():
+        prm = cur / "params.json"
+        if cfg.is_file() or prm.is_file():
             if cur.name.lower().endswith("-assistant"):
-                has_w, _ = _dir_weights_size(cur)
+                has_w, _, _ = _dir_weights_size(cur)
                 if has_w:
                     assistants.append(cur)
                 return

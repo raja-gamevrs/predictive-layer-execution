@@ -21,7 +21,6 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { HStack, VStack } from "@astryxdesign/core/Layout";
-import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
 import { SelectableCard } from "@astryxdesign/core/SelectableCard";
 import { Selector } from "@astryxdesign/core/Selector";
@@ -32,6 +31,7 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import type { GlobalSettings, GoalId, ModelEntry, PlanConfig, PlanResponse, PresetProfile, ServerStatus, ServingMode } from "../types";
 import { resolveTokenPreset } from "../types";
 import * as api from "../lib/api";
+import { LoadProgressCard } from "../components/LoadProgressCard";
 
 interface ModelsViewProps {
   apiKey: string;
@@ -257,11 +257,15 @@ export function ModelsView({
   const supported = planData?.plan.supported_levers;
   const modelFamily = planData?.model.family || "model";
   const totalVram = mem?.vram_total_gb || hw?.vram_total_gb || 32;
-  const wPct = mem ? Math.min(100, (mem.weights_vram_gb / totalVram) * 100) : 0;
-  const dPct = mem ? Math.min(100 - wPct, (mem.drafter_vram_gb / totalVram) * 100) : 0;
-  const kPct = mem ? Math.min(100 - wPct - dPct, (mem.kv_vram_gb / totalVram) * 100) : 0;
-  const oPct = mem ? Math.min(100 - wPct - dPct - kPct, (mem.overhead_vram_gb / totalVram) * 100) : 0;
+  const otherVram = mem?.other_vram_gb ?? 0;
+  const xPct = mem ? Math.min(100, (otherVram / totalVram) * 100) : 0;
+  const wPct = mem ? Math.min(100 - xPct, (mem.weights_vram_gb / totalVram) * 100) : 0;
+  const dPct = mem ? Math.min(100 - xPct - wPct, (mem.drafter_vram_gb / totalVram) * 100) : 0;
+  const kPct = mem ? Math.min(100 - xPct - wPct - dPct, (mem.kv_vram_gb / totalVram) * 100) : 0;
+  const oPct = mem ? Math.min(100 - xPct - wPct - dPct - kPct, (mem.overhead_vram_gb / totalVram) * 100) : 0;
   const ceilPct = mem ? Math.min(99, (mem.vram_ceiling_gb / totalVram) * 100) : 90;
+  const liveOtherVram = hw?.vram_other_gb ?? status?.vram?.other_gb ?? 0;
+  const liveFreeVram = hw?.vram_free_gb ?? status?.vram?.free_gb;
 
   const kMax = supported?.k_max ?? 4;
   const kOptions = Array.from({ length: kMax + 1 }, (_, i) => ({
@@ -298,29 +302,20 @@ export function ModelsView({
       {status?.state === "error" && status?.error ? (
         <Banner
           status="error"
-          title={`Model load failed (${status.model_id || "unknown"})`}
+          title={`Model load failed (${status.failed_model_id || status.load_progress?.failed_model || status.model_id || "unknown"})`}
           description={status.error}
           endContent={
             <Button label="Dismiss" size="sm" variant="secondary" onClick={() => void handleUnload()} />
           }
         />
       ) : null}
-      {status?.state === "loading" ? (
-        <Banner
-          status="info"
-          title={`Loading / hot-swapping ${status.model_id || "model"} (${status.mode})...`}
-          description={
-            <VStack gap={2}>
-              <Text type="supporting">Warming Triton kernels & CUDA graphs in background.</Text>
-              <ProgressBar label="Loading progress" isIndeterminate />
-            </VStack>
-          }
-          endContent={
-            <HStack gap={2}>
-              <Button label="Open Chat While Loading" variant="secondary" size="sm" onClick={onOpenChat} />
-              <Button label="Cancel Load" variant="destructive" size="sm" onClick={() => void handleUnload()} />
-            </HStack>
-          }
+      {status?.state === "loading" && status ? (
+        <LoadProgressCard
+          status={status}
+          compact
+          busy={Boolean(actionBusy)}
+          onOpenChat={onOpenChat}
+          onCancelLoad={() => void handleUnload()}
         />
       ) : null}
       {planError ? <Banner status="error" title="Planner / Runtime Notice" description={planError} /> : null}
@@ -331,18 +326,30 @@ export function ModelsView({
           <HStack gap={3} align="center" style={{ flexWrap: "wrap" }}>
             <Cpu size={18} />
             <Text weight="semibold">{hw?.gpu_name || status?.gpu_name || "CUDA GPU"}</Text>
-            <Badge variant="neutral" label={`VRAM ${hw ? hw.vram_total_gb.toFixed(1) : "?"} GB`} />
+            <Badge
+              variant={liveFreeVram !== undefined && liveFreeVram < 4 ? "warning" : "neutral"}
+              label={`VRAM ${liveFreeVram !== undefined ? `${liveFreeVram.toFixed(1)} free / ` : ""}${hw ? hw.vram_total_gb.toFixed(1) : "?"} GB`}
+            />
+            {liveOtherVram >= 1.5 ? (
+              <Badge variant="warning" label={`Other GPU Apps: ${liveOtherVram.toFixed(1)} GB`} />
+            ) : null}
             <Badge variant="neutral" label={`System RAM ${hw ? hw.ram_available_gb.toFixed(1) : "?"} / ${hw ? hw.ram_total_gb.toFixed(0) : "?"} GB free`} />
             <Badge variant="neutral" label={`${hw?.cpu_cores ?? "?"} CPU cores`} />
           </HStack>
           <HStack gap={3} align="center" style={{ flexWrap: "wrap" }}>
             <StatusDot
-              variant={status?.state === "ready" ? "success" : status?.state === "loading" ? "warning" : "neutral"}
+              variant={status?.state === "ready" ? "success" : status?.state === "loading" ? "warning" : status?.state === "error" ? "error" : "neutral"}
               label={status?.state || "idle"}
               isPulsing={status?.state === "loading"}
             />
             <Text type="label" style={{ wordBreak: "break-word" }}>
-              {status?.model_id ? `Loaded: ${status.model_id} (${status.mode})` : "No model loaded"}
+              {status?.state === "ready" && status?.model_id
+                ? `Loaded: ${status.model_id} (${status.mode})`
+                : status?.state === "loading"
+                ? `Loading: ${status.load_progress?.target_model || status.model_id || "model"} (${status.load_progress?.percent ?? 0}%)`
+                : status?.state === "error"
+                ? "Load failed · GPU idle"
+                : "No model loaded"}
             </Text>
           </HStack>
         </HStack>
@@ -383,6 +390,9 @@ export function ModelsView({
                     <Badge variant="neutral" label={`${m.size_gb.toFixed(1)} GB`} />
                     <Badge variant="info" label={m.format.toUpperCase()} />
                     <Badge variant="neutral" label={m.family} />
+                    {(m.shards ?? 1) > 1 ? <Badge variant="neutral" label={`${m.shards} shards`} /> : null}
+                    {(m.missing_shards ?? 0) > 0 ? <Badge variant="error" label={`Missing ${m.missing_shards} shard(s)`} /> : null}
+                    {m.size_gb > 45 ? <Badge variant="warning" label="Needs >32 GB" /> : null}
                     {m.has_mtp ? <Badge variant="purple" label="MTP" /> : null}
                     {m.supports_batched && m.size_gb <= 45 ? <Badge variant="teal" label="Batched" /> : null}
                   </HStack>
@@ -715,6 +725,9 @@ export function ModelsView({
               </HStack>
 
               <div className="radan-seg-track">
+                {otherVram > 0 ? (
+                  <div style={{ width: `${xPct}%`, background: "#d97706" }} title={`Other GPU Apps / OS ${otherVram} GB`} />
+                ) : null}
                 <div style={{ width: `${wPct}%`, background: "#2563eb" }} title={`Weights ${mem.weights_vram_gb} GB`} />
                 <div style={{ width: `${dPct}%`, background: "#7c3aed" }} title={`Drafter ${mem.drafter_vram_gb} GB`} />
                 <div style={{ width: `${kPct}%`, background: "#059669" }} title={`KV Cache ${mem.kv_vram_gb} GB`} />
@@ -723,6 +736,7 @@ export function ModelsView({
               </div>
 
               <HStack gap={4} style={{ flexWrap: "wrap" }}>
+                {otherVram > 0 ? <Text type="supporting">Other Apps/OS: {otherVram} GB</Text> : null}
                 <Text type="supporting">Weights: {mem.weights_vram_gb} GB</Text>
                 <Text type="supporting">Drafter: {mem.drafter_vram_gb} GB</Text>
                 <Text type="supporting">KV Cache: {mem.kv_vram_gb} GB</Text>
@@ -767,23 +781,32 @@ export function ModelsView({
                 {`Target: ${selectedModel} · mode: ${effectiveCfg.mode} · batch: ${effectiveCfg.batch_size} · ctx: ${Math.round(effectiveCfg.max_context / 1024)}K · kv: ${effectiveCfg.kv_mode} · draft: ${effectiveCfg.draft} (k=${effectiveCfg.k}) · graphs: ${effectiveCfg.cuda_graphs ? "ON" : "OFF"} · prefix: ${effectiveCfg.prefix_cache ? "ON" : "OFF"} · lookup: ${effectiveCfg.prompt_lookup ? "ON" : "OFF"}`}
               </Text>
 
+              {status?.state === "loading" && status ? (
+                <LoadProgressCard
+                  status={status}
+                  busy={Boolean(actionBusy)}
+                  onOpenChat={onOpenChat}
+                  onCancelLoad={() => void handleUnload()}
+                />
+              ) : null}
+
               <HStack gap={4} justify="between" style={{ flexWrap: "wrap", paddingTop: 4 }}>
                 <HStack gap={3} style={{ flexWrap: "wrap" }}>
-                  <Button
-                    label={
-                      actionBusy ||
-                      (status?.state === "loading"
-                        ? `Loading ${status.model_id || "model"}...`
-                        : status?.state === "ready"
-                        ? "Hot-Swap / Load Config"
-                        : "Start Serving Model")
-                    }
-                    variant="primary"
-                    icon={<Play size={14} />}
-                    isLoading={Boolean(actionBusy) || status?.state === "loading"}
-                    isDisabled={!selectedModel || Boolean(actionBusy) || status?.state === "loading"}
-                    onClick={() => void handleLoadModel()}
-                  />
+                  {status?.state !== "loading" ? (
+                    <Button
+                      label={
+                        actionBusy
+                          ? actionBusy
+                          : status?.state === "ready"
+                          ? "Hot-Swap / Load Config"
+                          : "Start Serving Model"
+                      }
+                      variant="primary"
+                      icon={<Play size={14} />}
+                      isDisabled={!selectedModel || Boolean(actionBusy)}
+                      onClick={() => void handleLoadModel()}
+                    />
+                  ) : null}
                   {status?.state === "ready" ? (
                     <Button
                       label="Quick Benchmark (24t)"
@@ -793,15 +816,9 @@ export function ModelsView({
                       onClick={() => void handleQuickBench()}
                     />
                   ) : null}
-                  {status?.state === "ready" || status?.state === "loading" || status?.state === "error" ? (
+                  {status?.state === "ready" || status?.state === "error" ? (
                     <Button
-                      label={
-                        status?.state === "loading"
-                          ? "Cancel Load"
-                          : status?.state === "error"
-                          ? "Clear Error"
-                          : "Unload Model"
-                      }
+                      label={status?.state === "error" ? "Clear Error" : "Unload Model"}
                       variant="destructive"
                       icon={<Square size={14} />}
                       isDisabled={Boolean(actionBusy)}

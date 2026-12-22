@@ -18,7 +18,6 @@ import { ChatComposer, ChatComposerDrawer } from "@astryxdesign/core/Chat";
 import { Collapsible } from "@astryxdesign/core/Collapsible";
 import { HStack, VStack } from "@astryxdesign/core/Layout";
 import { Markdown } from "@astryxdesign/core/Markdown";
-import { ProgressBar } from "@astryxdesign/core/ProgressBar";
 import { Selector } from "@astryxdesign/core/Selector";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text, Heading } from "@astryxdesign/core/Text";
@@ -35,6 +34,7 @@ import type {
 import { formatTokenPresetLabel, resolveTokenPreset } from "../types";
 import { splitThinking, streamChatCompletion } from "../lib/stream";
 import { extractArtifacts } from "../components/PreviewPane";
+import { LoadProgressCard } from "../components/LoadProgressCard";
 
 export interface ChatSettings {
   temperature: string;
@@ -435,23 +435,10 @@ export function ChatView({
 
   return (
     <div className="radan-chat-shell">
-      {isLoadingModel ? (
+      {isLoadingModel && status ? (
         <div className="radan-loading-strip" data-testid="chat-loading-indicator">
           <div className="radan-loading-inner">
-            <Card padding={3} variant="muted">
-              <VStack gap={2}>
-                <HStack justify="between" align="center" style={{ flexWrap: "wrap", gap: 8 }}>
-                  <HStack gap={2} align="center">
-                    <StatusDot variant="warning" label="Loading" isPulsing />
-                    <Text weight="semibold">
-                      {`Loading / hot-swapping ${status?.model_id || "model"} (${status?.mode || "single"})...`}
-                    </Text>
-                  </HStack>
-                  <Badge variant="warning" label="Warming Triton kernels & CUDA graphs" />
-                </HStack>
-                <ProgressBar label="Model loading progress" isIndeterminate />
-              </VStack>
-            </Card>
+            <LoadProgressCard status={status} compact />
           </div>
         </div>
       ) : null}
@@ -730,25 +717,22 @@ export function ChatView({
             onSubmit={(val) => void sendPrompt(val)}
             onStop={handleStop}
             isStopShown={isStreaming}
-            headerContext={
+              headerContext={
               isLoadingModel ? (
                 <HStack gap={2} align="center">
                   <StatusDot variant="warning" label="Loading" isPulsing />
                   <Text type="supporting" color="secondary">
-                    {`Loading ${status?.model_id || "model"} — type freely & submit to queue`}
+                    {`Loading ${status?.load_progress?.target_model || status?.model_id || "model"} (${status?.load_progress?.percent ?? 0}%) — type freely & submit to queue`}
                   </Text>
                 </HStack>
               ) : undefined
             }
             placeholder={
               isReady
-                ? `Message ${status?.model_id} · max ${formatTokenPresetLabel(
-                    settings.maxTokensPreset,
-                    globalSettings.unlimitedCeiling
-                  )}...`
+                ? "Ask anything..."
                 : isLoadingModel
-                ? `Draft your prompt while ${status?.model_id || "model"} loads (submit to queue)...`
-                : "Type a draft, or load a model in Models & Setup..."
+                ? "Draft while loading (submit to queue)..."
+                : "Load a model in Models & Setup..."
             }
             drawer={drawerContent}
             footerActions={

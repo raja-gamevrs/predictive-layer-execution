@@ -1,0 +1,12 @@
+{
+  "max_len": 131072,
+  "kv_mode": "int8",
+  "vram_alloc_gb": 17.9,
+  "vram_reserved_gb": 18.09,
+  "struct_1024": {
+    "tok_s": 568.8,
+    "accept_pct": 82.0,
+    "avg_tpr": 13.3,
+    "n_out": 1023
+  }
+}

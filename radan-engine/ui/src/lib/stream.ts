@@ -96,12 +96,18 @@ export async function streamChatCompletion(
     });
   };
 
-  const resp = await fetch("/v1/chat/completions", {
-    method: "POST",
-    headers: authHeaders(apiKey),
-    body: JSON.stringify(payload),
-    signal,
-  });
+  let resp: Response;
+  try {
+    resp = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: authHeaders(apiKey),
+      body: JSON.stringify(payload),
+      signal,
+    });
+  } catch (err) {
+    if ((err as Error)?.name === "AbortError") throw err;
+    throw new Error("Connection to Radan server was interrupted before the first token arrived.");
+  }
 
   if (!resp.ok) {
     const txt = await resp.text();
@@ -161,6 +167,22 @@ export async function streamChatCompletion(
         scheduleFlush(false);
       }
     }
+  } catch (err) {
+    if ((err as Error)?.name === "AbortError") throw err;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const isNetDrop =
+      rawMsg === "Load failed" ||
+      rawMsg === "Failed to fetch" ||
+      rawMsg.toLowerCase().includes("network") ||
+      rawMsg.toLowerCase().includes("abort");
+    if (isNetDrop) {
+      throw new Error(
+        contentBuf.length > 0
+          ? "Stream connection dropped by browser/network mid-response (e.g. mobile screen lock, backgrounded tab, or Wi-Fi hiccup). Partial output preserved."
+          : "Connection to Radan server was interrupted before the first token arrived."
+      );
+    }
+    throw err;
   } finally {
     cancelPendingRaf();
   }

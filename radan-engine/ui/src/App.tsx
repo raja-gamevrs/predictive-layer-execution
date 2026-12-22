@@ -218,17 +218,20 @@ export default function App() {
     }
   }, [apiKey]);
 
+  const isLoadingNow = status?.state === "loading";
+
   useEffect(() => {
     void refreshStatus();
     void refreshModels(false);
     void refreshPresets();
     void refreshRequests();
+    const intervalMs = isLoadingNow ? 500 : 1500;
     const timer = window.setInterval(() => {
       void refreshStatus();
       if (screen === "serving") void refreshRequests();
-    }, 1500);
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [refreshStatus, refreshModels, refreshPresets, refreshRequests, screen]);
+  }, [refreshStatus, refreshModels, refreshPresets, refreshRequests, screen, isLoadingNow]);
 
   const activeThread = threads.find((t) => t.id === activeThreadId) || threads[0];
   const artifacts = extractArtifacts(activeThread.messages);
@@ -396,12 +399,22 @@ export default function App() {
             <StatusDot variant="warning" label="Loading" isPulsing />
           ) : null}
           <Badge
-            variant={status?.state === "ready" ? "green" : status?.state === "loading" ? "warning" : "neutral"}
+            variant={
+              status?.state === "ready"
+                ? "green"
+                : status?.state === "loading"
+                ? "warning"
+                : status?.state === "error"
+                ? "error"
+                : "neutral"
+            }
             label={
               status?.state === "loading"
-                ? `Loading ${status.model_id || "model"} · ${status.mode}...`
-                : status?.model_id
+                ? `Loading ${status.load_progress?.target_model || status.model_id || "model"} · ${status.load_progress?.percent ?? 0}%`
+                : status?.state === "ready" && status?.model_id
                 ? `${status.model_id} · ${status.mode}`
+                : status?.state === "error"
+                ? "Load failed · Idle"
                 : "Idle"
             }
           />

@@ -9,6 +9,8 @@ CUDA graph capture).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import gc
+from typing import Any
 
 import torch
 
@@ -17,6 +19,117 @@ GIB = float(1024 ** 3)
 
 class VRAMBudgetError(RuntimeError):
     """Raised when a requested allocation would exceed the safe dedicated VRAM budget."""
+
+
+class LoadCancelledError(RuntimeError):
+    """Raised when a model load is cancelled mid-flight and GPU resources are reclaimed."""
+
+
+def release_gpu_objects(*objs: Any) -> None:
+    """Break tensor/CUDA-graph references on loaded engines/decoders and reclaim GPU VRAM & CPU RAM."""
+    visited: set[int] = set()
+    queue_objs: list[Any] = [o for o in objs if o is not None]
+    while queue_objs:
+        obj = queue_objs.pop()
+        if obj is None or id(obj) in visited:
+            continue
+        visited.add(id(obj))
+        close_fn = getattr(obj, "close", None)
+        if callable(close_fn) and type(obj).__name__ in ("TieredExpertStore", "_RawSafetensorsReader"):
+            try:
+                close_fn()
+            except Exception:
+                pass
+        for attr in (
+            "_qwen4_runner",
+            "_mistral5_mtp",
+            "_dflash2",
+            "_dflash2_runner",
+            "_mtp",
+            "_mtp_head",
+            "_assistant",
+            "_dspark",
+            "_dspark_drafter",
+            "dec",
+            "model",
+            "expert_store",
+            "blocks",
+            "mtp_block",
+            "_pinned_blobs",
+            "_pinned_by_layer",
+            "_mmap_handles",
+            "gpu_w1",
+            "gpu_w1_s",
+            "gpu_w2",
+            "gpu_w2_s",
+            "w1_ptrs",
+            "w1s_ptrs",
+            "w2_ptrs",
+            "w2s_ptrs",
+            "_m1_graph",
+            "_m4_graph",
+            "_mtp_graph",
+            "kv_pool",
+            "idx_state",
+            "kv",
+            "mtp",
+            "layers",
+            "_v_graphs",
+            "_s_graphs",
+            "_d_graphs",
+            "_v_bufs",
+            "_s_buf",
+            "_v_pool",
+            "_d_pool",
+            "_graph",
+            "_prefix_ckpts",
+            "embed_cpu",
+            "ple_table_cpu",
+        ):
+            try:
+                child = getattr(obj, attr, None)
+            except Exception:
+                child = None
+            if child is not None:
+                if isinstance(child, list):
+                    child.clear()
+                elif isinstance(child, dict):
+                    for v in list(child.values()):
+                        if hasattr(v, "close") and callable(v.close):
+                            try:
+                                v.close()
+                            except Exception:
+                                pass
+                    child.clear()
+                elif not isinstance(child, (int, float, str, bool, bytes)):
+                    queue_objs.append(child)
+        try:
+            d = getattr(obj, "__dict__", None)
+            if isinstance(d, dict):
+                d.clear()
+        except Exception:
+            pass
+    objs = ()
+    gc.collect()
+    gc.collect()
+    if torch.cuda.is_available():
+        try:
+            torch.cuda.synchronize()
+        except Exception:
+            pass
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+        try:
+            torch.cuda.ipc_collect()
+        except Exception:
+            pass
+    if hasattr(torch._C, "_host_emptyCache"):
+        try:
+            torch._C._host_emptyCache()
+        except Exception:
+            pass
 
 
 def vram_stats(device: int = 0) -> dict[str, float]:
@@ -28,15 +141,19 @@ def vram_stats(device: int = 0) -> dict[str, float]:
             "used_gb": 0.0,
             "torch_alloc_gb": 0.0,
             "torch_reserved_gb": 0.0,
+            "external_vram_gb": 0.0,
         }
     free_b, total_b = torch.cuda.mem_get_info(device)
     used_b = total_b - free_b
+    used_gb = used_b / GIB
+    torch_reserved_gb = torch.cuda.memory_reserved(device) / GIB
     return {
         "free_gb": free_b / GIB,
         "total_gb": total_b / GIB,
-        "used_gb": used_b / GIB,
+        "used_gb": used_gb,
         "torch_alloc_gb": torch.cuda.memory_allocated(device) / GIB,
-        "torch_reserved_gb": torch.cuda.memory_reserved(device) / GIB,
+        "torch_reserved_gb": torch_reserved_gb,
+        "external_vram_gb": max(0.0, used_gb - torch_reserved_gb),
     }
 
 

@@ -14,6 +14,26 @@ export interface HardwareInfo {
   ram_available_gb: number;
   cpu_cores: number;
   platform: string;
+  vram_torch_reserved_gb?: number;
+  vram_other_gb?: number;
+}
+
+export interface LoadStageStep {
+  key: string;
+  label: string;
+  status: "done" | "active" | "error" | "pending";
+}
+
+export interface LoadProgress {
+  active: boolean;
+  target_model: string | null;
+  failed_model: string | null;
+  stage: string;
+  stage_label: string;
+  percent: number;
+  detail: string;
+  elapsed_s: number;
+  stages: LoadStageStep[];
 }
 
 export interface SlotStatus {
@@ -42,6 +62,7 @@ export interface BenchmarkResult {
 export interface ServerStatus {
   state: "idle" | "loading" | "ready" | "error";
   error: string | null;
+  failed_model_id?: string | null;
   mode: ServingMode;
   model_id: string | null;
   model_path: string | null;
@@ -52,6 +73,7 @@ export interface ServerStatus {
   tri_budget: number;
   levers?: Partial<PlanConfig>;
   load_elapsed_s: number;
+  load_progress?: LoadProgress;
   gpu_name: string;
   vram: {
     used_gb: number;
@@ -59,6 +81,8 @@ export interface ServerStatus {
     free_gb: number;
     ceiling_gb: number;
     headroom_gb: number;
+    other_gb?: number;
+    radan_gb?: number;
   };
   queue_depth: number;
   active_slots: number;
@@ -88,6 +112,10 @@ export interface ModelEntry {
   supports_batched: boolean;
   assistant_path: string | null;
   recommended_modes: string[];
+  shards?: number;
+  missing_shards?: number;
+  has_tokenizer?: boolean;
+  scan_notes?: string[];
 }
 
 export interface PlanConfig {
@@ -151,6 +179,7 @@ export interface PlanResponse {
       drafter_vram_gb: number;
       kv_vram_gb: number;
       overhead_vram_gb: number;
+      other_vram_gb?: number;
       total_vram_gb: number;
       vram_ceiling_gb: number;
       vram_total_gb: number;

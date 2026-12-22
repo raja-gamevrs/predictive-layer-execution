@@ -25,10 +25,11 @@ import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 import torch
 
-from radan_engine.vram import VRAMGuard, estimate_kv_bytes, vram_stats
+from radan_engine.vram import LoadCancelledError, VRAMGuard, estimate_kv_bytes, release_gpu_objects, vram_stats
 
 FAMILIES = {
     "qwen3": "qwen3",
@@ -38,6 +39,9 @@ FAMILIES = {
     "inkling2_loop": "inkling2",
     "qwen4_moe": "qwen4_moe",
     "qwen4_moe_text": "qwen4_moe",
+    "muse_glimmer": "muse_glimmer",
+    "muse_glimmer_text": "muse_glimmer",
+    "mistral5": "mistral5",
 }
 
 
@@ -56,6 +60,8 @@ def _family(config: dict) -> str:
     mt = config.get("model_type", "")
     if mt == "inkling2_loop" or "loop_config" in config:
         return "inkling2"
+    if mt.startswith("muse_glimmer") or config.get("text_config", {}).get("model_type", "").startswith("muse_glimmer"):
+        return "muse_glimmer"
     if mt.startswith("qwen4_moe") or config.get("text_config", {}).get("model_type", "").startswith("qwen4_moe"):
         return "qwen4_moe"
     if mt.startswith("qwen3_5") or mt.startswith("qwen3_8"):
@@ -104,8 +110,14 @@ def _detect_family(path: str | Path) -> tuple[str, dict]:
         raise ValueError(f"unsupported GGUF architecture {arch!r} in {p}")
 
     cfg_path = p / "config.json"
+    prm_path = p / "params.json"
+    if not cfg_path.exists() and prm_path.exists():
+        cfg = json.loads(prm_path.read_text(encoding="utf-8"))
+        if "hybrid_layer_pattern" in cfg and "gdp" in cfg and "dsa" in cfg:
+            return "mistral5", cfg
+        raise ValueError(f"unsupported params.json model at {p}")
     if not cfg_path.exists():
-        raise FileNotFoundError(f"no config.json or GGUF found at {p}")
+        raise FileNotFoundError(f"no config.json, params.json, or GGUF found at {p}")
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     return _family(cfg), cfg
 
@@ -157,6 +169,10 @@ def _approx_kv_gb(family: str, max_len: int, mode: str, cfg: dict | None = None)
         return estimate_kv_bytes(5, 2, 512, max_len, mode) / gib
     if family in ("bonsai25", "qwen35"):
         return estimate_kv_bytes(16, 4, 256, max_len, mode) / gib
+    if family == "muse_glimmer":
+        return estimate_kv_bytes(13, 2, 128, max_len, mode) / gib
+    if family == "mistral5":
+        return estimate_kv_bytes(8, 1, 256, max_len, mode) / gib
     if family == "qwen4_moe":
         return estimate_kv_bytes(11, 2, 256, max_len, mode) / gib
     return 0.0
@@ -165,11 +181,19 @@ def _approx_kv_gb(family: str, max_len: int, mode: str, cfg: dict | None = None)
 def _resolve_tokenizer(path: str | Path, tokenizer_path: str | None, existing=None):
     if existing is not None and tokenizer_path is None:
         return existing
+    p = Path(path)
+    if tokenizer_path is None and p.is_dir() and (p / "tekken.json").is_file():
+        from radan_engine.tekken import TekkenTokenizer
+
+        return TekkenTokenizer(p / "tekken.json")
+    if tokenizer_path is not None and Path(tokenizer_path).name == "tekken.json":
+        from radan_engine.tekken import TekkenTokenizer
+
+        return TekkenTokenizer(tokenizer_path)
     from transformers import AutoTokenizer
 
     if tokenizer_path is not None:
         return AutoTokenizer.from_pretrained(tokenizer_path)
-    p = Path(path)
     if p.is_dir():
         return AutoTokenizer.from_pretrained(str(p))
     parent = p.parent
@@ -215,6 +239,9 @@ class Engine:
         self._dspark = None
         self._dspark_drafter = None
         self._qwen4_runner = None
+        self._dflash2 = None
+        self._dflash2_runner = None
+        self._mistral5_mtp = None
 
     def active_levers(self) -> dict:
         return {
@@ -251,6 +278,8 @@ class Engine:
         prefix_cache: bool = True,
         prompt_lookup: bool = True,
         adaptive_k: bool = True,
+        progress_cb: Callable[[str, int, str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> "Engine":
         """Load any supported model family with VRAMGuard protection and Basalt/Strata speed levers.
 
@@ -258,271 +287,405 @@ class Engine:
         draft: "auto" | "adaptive" | "none" | "int4" | "mtp" | "assistant" | "dspark" | "tree"
         kv_mode: "auto" | "bf16" | "int8" | "int4"
         """
-        guard = VRAMGuard(ceiling_gb=vram_ceiling_gb)
-        guard.snapshot("engine_load")
-        family, cfg = _detect_family(path)
-        eff_kv = _choose_kv_mode(family, max_context, kv_mode, guard, cfg=cfg)
-        p = Path(path)
+        def _emit(stage: str, pct: int, detail: str):
+            if progress_cb is not None:
+                progress_cb(stage, pct, detail)
 
+        def _chk_cancel():
+            if cancel_check is not None and cancel_check():
+                raise LoadCancelledError("Model load cancelled by user")
+
+        eng = None
+        dec = None
         model = None
         tokenizer = None
-        native = None
         mtp_obj = None
         asst_obj = None
         dspark_runner = None
         dspark_drafter = None
+        dflash2_obj = None
+        dflash2_runner = None
+        mistral5_mtp = None
+        runner = None
 
-        if family == "bonsai25":
-            from radan_engine.qwen35_decode import Qwen35Decoder
+        try:
+            _chk_cancel()
+            _emit("preflight", 10, f"Checking live VRAM budget (ceiling {vram_ceiling_gb:.1f} GB)...")
+            guard = VRAMGuard(ceiling_gb=vram_ceiling_gb)
+            guard.snapshot("engine_load")
+            family, cfg = _detect_family(path)
+            eff_kv = _choose_kv_mode(family, max_context, kv_mode, guard, cfg=cfg)
+            p = Path(path)
+            native = None
 
-            if weights in ("auto", "native", "q2_0"):
-                weights = "q2_0"
-            else:
-                raise ValueError(f"Bonsai 2.5 GGUF runs native Q2_0 weights (got weights={weights!r})")
-            has_mtp = int(cfg.get("qwen35.nextn_predict_layers", 0)) > 0
-            if draft == "auto":
-                draft = "adaptive" if has_mtp else "none"
-            if k is None:
-                k = 3 if (max_context >= 65536 and draft != "none") else (4 if draft != "none" else 0)
-            with torch.inference_mode():
-                dec = Qwen35Decoder.from_gguf(path, max_len=max_context, device=device, kv_mode=eff_kv, vram_guard=guard)
-                dec.compile_step(bool(cuda_graphs))
-                if draft in ("adaptive", "mtp", "tree"):
-                    if not has_mtp:
-                        raise ValueError("Bonsai GGUF has no MTP layer (qwen35.nextn_predict_layers == 0)")
-                    from radan_engine.mtp_spec import MTPLayer
+            if family == "bonsai25":
+                from radan_engine.qwen35_decode import Qwen35Decoder
 
-                    mtp_obj = MTPLayer.from_gguf(dec, path)
-            tokenizer = _resolve_tokenizer(path, tokenizer_path)
-
-        elif family == "gemma4_moe":
-            from radan_engine.gemma4_moe_decode import Gemma4MoEDecoder
-
-            if weights in ("auto", "native", "q4_0"):
-                weights = "q4_0"
-            else:
-                raise ValueError(f"Gemma 4 MoE GGUF runs Q4_0/Q6_K weights (got weights={weights!r})")
-            if draft == "auto":
-                draft = "adaptive" if assistant_path else "none"
-            if k is None:
-                k = 4 if draft in ("adaptive", "assistant") else (7 if draft == "tree" else 0)
-            with torch.inference_mode():
-                dec = Gemma4MoEDecoder.from_gguf(path, max_len=max_context, kv_mode=eff_kv, device=device, vram_guard=guard)
-                dec.compile_step(bool(cuda_graphs))
-                if draft in ("adaptive", "assistant", "tree"):
-                    if not assistant_path:
-                        raise ValueError("Gemma 4 MoE speculative drafting requires assistant_path=...")
-                    from radan_engine.gemma4_assistant import Gemma4Assistant
-
-                    asst_obj = Gemma4Assistant.from_pretrained(
-                        assistant_path, max_len=max_context, device=device, quant_head="q8_0", vram_guard=guard
-                    )
-            tokenizer = _resolve_tokenizer(path, tokenizer_path)
-
-        elif family == "inkling2":
-            from radan_engine.inkling2_decode import Inkling2LoopedDecoder
-
-            if weights in ("auto", "native", "nvfp4", "nvfp4_mxfp8"):
-                weights = "nvfp4_mxfp8"
-            else:
-                raise ValueError(f"Inkling 2 runs native NVFP4/MXFP8 weights (got weights={weights!r})")
-            has_mtp = (p / "mtp.safetensors").exists()
-            if draft == "auto":
-                draft = "adaptive" if has_mtp else "none"
-            if k is None:
-                k = 7 if draft in ("adaptive", "dspark") else 0
-            with torch.inference_mode():
-                dec = Inkling2LoopedDecoder.from_pretrained(
-                    path, max_context=max_context, kv_mode=eff_kv, device=device, vram_ceiling_gb=vram_ceiling_gb
-                )
-                if draft in ("adaptive", "dspark"):
-                    if not has_mtp:
-                        raise FileNotFoundError(f"mtp.safetensors missing in {path} for DSpark draft={draft!r}")
-                    from radan_engine.dspark_mtp import Inkling2DSparkDrafter, Inkling2DSparkRunner
-
-                    dr_kv = "bf16" if max_context <= 32768 else "int8"
-                    dspark_drafter = Inkling2DSparkDrafter.from_pretrained(
-                        dec, path, max_context=max_context, kv_mode=dr_kv, head_mode="q8",
-                        draft_window=draft_window, vram_guard=guard,
-                    )
-                    dspark_runner = Inkling2DSparkRunner(dec, dspark_drafter)
-            tokenizer = _resolve_tokenizer(path, tokenizer_path)
-
-        elif family == "qwen4_moe" and (p.is_file() or p.suffix.lower() == ".gguf"):
-            from radan_engine.qwen4_decode import Qwen4MoeDecoder
-
-            if weights in ("auto", "native", "nvfp4", "fp8_row", "nvfp4_fp8"):
-                dense_q = "fp8_row"
-                weights = "gguf_nvfp4_fp8"
-            elif weights in ("nvfp4_bf16", "bf16"):
-                dense_q = "bf16"
-                weights = "gguf_nvfp4_bf16"
-            else:
-                raise ValueError(f"Qwen4-35B-A3B GGUF runs NVFP4 experts + FP8/BF16 dense (got weights={weights!r})")
-            has_mtp = int(cfg.get("qwen4exp.nextn_predict_layers", 0)) > 0
-            if draft == "auto":
-                draft = "adaptive" if has_mtp else "none"
-            if k is None:
-                k = 3 if draft != "none" else 0
-            with torch.inference_mode():
-                dec = Qwen4MoeDecoder.from_gguf(
-                    path, max_len=max_context, device=device, kv_mode=eff_kv,
-                    vram_guard=guard, load_mtp=(draft != "none" and has_mtp), dense_quant=dense_q,
-                )
-                dec.compile_step(bool(cuda_graphs))
-                mtp_obj = dec._mtp_head
-            fallback_tok = Path(r"G:\models\RadixArk\Qwen4-35B-A3B-NVFP4\tokenizer-compat")
-            tokenizer = _resolve_tokenizer(path, tokenizer_path)
-            if tokenizer is None and tokenizer_path is None and fallback_tok.is_dir():
-                tokenizer = _resolve_tokenizer(fallback_tok, None)
-
-        elif family == "qwen4_moe":
-            from radan_engine.qwen4_decode import Qwen4MoeDecoder
-
-            if weights in ("auto", "native", "nvfp4", "fp8_row", "nvfp4_fp8"):
-                dense_q = "fp8_row"
-                weights = "nvfp4_fp8"
-            elif weights in ("nvfp4_bf16", "bf16"):
-                dense_q = "bf16"
-                weights = "nvfp4_bf16"
-            else:
-                raise ValueError(f"Qwen4-35B-A3B runs native ModelOpt NVFP4 weights (got weights={weights!r})")
-            tc = cfg.get("text_config", cfg)
-            has_mtp = int(tc.get("mtp_num_hidden_layers", 0)) > 0
-            if draft == "auto":
-                draft = "adaptive" if has_mtp else "none"
-            if k is None:
-                k = 3 if draft != "none" else 0
-            with torch.inference_mode():
-                dec = Qwen4MoeDecoder.from_nvfp4(
-                    path, max_len=max_context, device=device, kv_mode=eff_kv,
-                    vram_guard=guard, load_mtp=(draft != "none" and has_mtp), dense_quant=dense_q,
-                )
-                dec.compile_step(bool(cuda_graphs))
-                mtp_obj = dec._mtp_head
-            tok_dir = p / "tokenizer-compat"
-            tokenizer = _resolve_tokenizer(tok_dir if tok_dir.is_dir() else path, tokenizer_path)
-
-        elif family == "qwen35" and not (p.is_file() or p.suffix.lower() == ".gguf") and _is_modelopt_nvfp4(cfg, p):
-            from radan_engine.qwen35_decode import Qwen35Decoder
-
-            if weights in ("auto", "native", "nvfp4"):
-                weights = "nvfp4_fp8"
-            else:
-                raise ValueError(f"Qwen3.5/3.8 ModelOpt NVFP4 runs native NVFP4/FP8 weights (got weights={weights!r})")
-            tc = cfg.get("text_config", cfg)
-            has_mtp = int(tc.get("mtp_num_hidden_layers", 0)) > 0 or (p / "model_mtp.safetensors").exists()
-            if draft == "auto":
-                draft = "adaptive" if has_mtp else "none"
-            if k is None:
-                k = 4 if draft != "none" else 0
-            with torch.inference_mode():
-                dec = Qwen35Decoder.from_nvfp4(path, max_len=max_context, device=device, kv_mode=eff_kv, vram_guard=guard)
-                dec.compile_step(bool(cuda_graphs))
-                if draft in ("adaptive", "mtp", "tree") and has_mtp:
-                    from radan_engine.mtp_spec import MTPLayer
-
-                    mtp_obj = MTPLayer(dec, path, head="dec")
-            tokenizer = _resolve_tokenizer(path, tokenizer_path)
-
-        elif family == "qwen35" and (p.is_file() or p.suffix.lower() == ".gguf"):
-            from radan_engine.qwen35_decode import Qwen35Decoder
-
-            if weights == "auto":
-                weights = "native"
-            has_mtp = int(cfg.get("qwen35.nextn_predict_layers", 0)) > 0
-            if draft == "auto":
-                draft = "adaptive" if has_mtp else "none"
-            if k is None:
-                k = 4 if draft != "none" else 0
-            with torch.inference_mode():
-                dec = Qwen35Decoder.from_gguf(path, max_len=max_context, device=device, kv_mode=eff_kv, vram_guard=guard)
-                dec.compile_step(bool(cuda_graphs))
-                if draft in ("adaptive", "mtp", "tree") and has_mtp:
-                    from radan_engine.mtp_spec import MTPLayer
-
-                    mtp_obj = MTPLayer.from_gguf(dec, path)
-            tokenizer = _resolve_tokenizer(path, tokenizer_path)
-
-        else:
-            # HF directory checkpoints: qwen3, gemma (dense), qwen35 (packed INT4/BF16)
-            from transformers import AutoModelForCausalLM, AutoTokenizer
-
-            from radan_engine.gemma4_decode import make_decoder
-
-            if _is_packed(cfg):
-                from radan_engine.quant.packed import load_packed
-
-                model, tokenizer, _ = load_packed(path, device, torch.bfloat16)
-            else:
-                tokenizer = AutoTokenizer.from_pretrained(path)
-                model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16).to(device).eval()
-            tokenizer = _resolve_tokenizer(path, tokenizer_path, existing=tokenizer)
-            if weights == "auto":
-                weights = "native" if family == "qwen35" else "q8"
-            if draft == "auto":
-                draft = {"qwen3": "none", "gemma": "none", "qwen35": "adaptive"}[family]
-            if k is None:
-                k = {"int4": 6, "mtp": 4, "adaptive": 4, "tree": 7}.get(draft, 0)
-            with torch.inference_mode():
-                dec = make_decoder(model, max_context)
-                dec.attn_impl, dec.rope_impl, dec.step_attn = "fast", "fused", "cudnn"
-                if family == "qwen3":
-                    if draft == "int4" and draft_codes:
-                        dec.load_int4_codes(draft_codes)
-                    elif draft == "int4":
-                        dec.quantize_int4(group=32, method="rtn", clip=True)
-                    if weights == "q8":
-                        dec.quantize_q8_target()
-                elif family == "gemma":
-                    if draft not in ("none",):
-                        raise ValueError("Gemma 4 dense: no exact draft (its INT4 self-draft flips tokens); use draft='none'")
-                    if weights == "q8":
-                        dec.quantize_q8_target(model, draft=False)
-                elif family == "qwen35":
-                    if weights == "q8":
-                        raise ValueError("Qwen3.5 / 3.8: the engine runs the checkpoint's own INT4 weights (weights='native')")
-                    if eff_kv != "bf16":
-                        dec.set_kv(eff_kv)
-                dec.compile_step(bool(cuda_graphs))
-            tc = cfg.get("text_config", cfg)
-            native = tc.get("max_position_embeddings") if family == "qwen3" else None
-            if family == "qwen35" and draft in ("adaptive", "mtp", "tree"):
-                from radan_engine.mtp_spec import MTPLayer
-
+                if weights in ("auto", "native", "q2_0"):
+                    weights = "q2_0"
+                else:
+                    raise ValueError(f"Bonsai 2.5 GGUF runs native Q2_0 weights (got weights={weights!r})")
+                has_mtp = int(cfg.get("qwen35.nextn_predict_layers", 0)) > 0
+                if draft == "auto":
+                    draft = "adaptive" if has_mtp else "none"
+                if k is None:
+                    k = 3 if (max_context >= 65536 and draft != "none") else (4 if draft != "none" else 0)
+                _emit("weights", 25, "Loading Bonsai 2.5 GGUF weights...")
                 with torch.inference_mode():
-                    mtp_obj = MTPLayer(dec, path, head="int4")
+                    dec = Qwen35Decoder.from_gguf(path, max_len=max_context, device=device, kv_mode=eff_kv, vram_guard=guard)
+                    _chk_cancel()
+                    _emit("warmup", 88, "Compiling Bonsai CUDA graphs...")
+                    dec.compile_step(bool(cuda_graphs))
+                    if draft in ("adaptive", "mtp", "tree"):
+                        if not has_mtp:
+                            raise ValueError("Bonsai GGUF has no MTP layer (qwen35.nextn_predict_layers == 0)")
+                        from radan_engine.mtp_spec import MTPLayer
 
-        eng = cls(
-            model, tokenizer, dec, family, path, weights, draft, k, native,
-            vram_guard=guard, kv_mode=eff_kv, draft_window=draft_window,
-            cuda_graphs=cuda_graphs, warmup=warmup,
-            prefix_cache=prefix_cache, prompt_lookup=prompt_lookup, adaptive_k=adaptive_k,
-        )
-        eng._mtp = mtp_obj
-        eng._assistant = asst_obj
-        eng._dspark = dspark_runner
-        eng._dspark_drafter = dspark_drafter
-        if family == "qwen4_moe" and dec.dev.type == "cuda" and max_context >= 64 and (mtp_obj is not None or prefix_cache or prompt_lookup or cuda_graphs):
-            from radan_engine.qwen4_decode import Qwen4MTPSpecRunner
+                        _emit("drafter", 78, "Loading Bonsai MTP drafter...")
+                        mtp_obj = MTPLayer.from_gguf(dec, path)
+                tokenizer = _resolve_tokenizer(path, tokenizer_path)
 
-            k_cap = max(3 if prompt_lookup else 1, k or 0)
-            with torch.inference_mode():
-                runner = Qwen4MTPSpecRunner(dec, mtp_obj, k_max=k_cap)
-                eng._qwen4_runner = runner
-                if warmup and cuda_graphs:
-                    runner.prefill_long(torch.zeros((32,), dtype=torch.long, device=dec.dev), chunk=32)
-                    runner.warmup_graphs(p0=32, k=k_cap)
-                    dec.conv_state.zero_()
-                    dec.rec_state.zero_()
-                    dec.ple_conv_state.zero_()
-                    dec.ple_token_hist.fill_(dec.ple_eos_id)
-                    dec.idx_state.zero_()
-                    if mtp_obj is not None:
-                        mtp_obj.idx_state.zero_()
+            elif family == "gemma4_moe":
+                from radan_engine.gemma4_moe_decode import Gemma4MoEDecoder
+
+                if weights in ("auto", "native", "q4_0"):
+                    weights = "q4_0"
+                else:
+                    raise ValueError(f"Gemma 4 MoE GGUF runs Q4_0/Q6_K weights (got weights={weights!r})")
+                if draft == "auto":
+                    draft = "adaptive" if assistant_path else "none"
+                if k is None:
+                    k = 4 if draft in ("adaptive", "assistant") else (7 if draft == "tree" else 0)
+                _emit("weights", 25, "Loading Gemma 4 MoE GGUF weights...")
+                with torch.inference_mode():
+                    dec = Gemma4MoEDecoder.from_gguf(path, max_len=max_context, kv_mode=eff_kv, device=device, vram_guard=guard)
+                    _chk_cancel()
+                    _emit("warmup", 88, "Compiling Gemma 4 MoE CUDA graphs...")
+                    dec.compile_step(bool(cuda_graphs))
+                    if draft in ("adaptive", "assistant", "tree"):
+                        if not assistant_path:
+                            raise ValueError("Gemma 4 MoE speculative drafting requires assistant_path=...")
+                        from radan_engine.gemma4_assistant import Gemma4Assistant
+
+                        _emit("drafter", 78, "Loading Gemma 4 shared-KV assistant...")
+                        asst_obj = Gemma4Assistant.from_pretrained(
+                            assistant_path, max_len=max_context, device=device, quant_head="q8_0", vram_guard=guard
+                        )
+                tokenizer = _resolve_tokenizer(path, tokenizer_path)
+
+            elif family == "muse_glimmer":
+                from radan_engine.muse_glimmer_decode import MuseGlimmerDecoder
+
+                prefill_w4a4 = weights not in ("nvfp4_w4a16", "w4a16", "bf16")
+                weights = "nvfp4_w4a4" if prefill_w4a4 else "nvfp4_w4a16"
+                if assistant_path is None:
+                    sib = p.parent / f"{p.name}-assistant"
+                    if sib.is_dir() and (sib / "model.safetensors").exists():
+                        assistant_path = str(sib)
+                if draft == "auto":
+                    draft = "dflash2" if assistant_path else "none"
+                if k is None:
+                    k = 15 if draft in ("dflash2", "adaptive") and assistant_path else 0
+                with torch.inference_mode():
+                    dec = MuseGlimmerDecoder.from_nvfp4(
+                        path,
+                        max_len=max_context,
+                        kv_mode=eff_kv,
+                        prefill_w4a4=prefill_w4a4,
+                        device=device,
+                        vram_guard=guard,
+                        progress_cb=progress_cb,
+                        cancel_check=cancel_check,
+                    )
+                    if draft in ("dflash2", "adaptive") and assistant_path:
+                        from radan_engine.dflash2 import DFlash2Drafter, MuseGlimmerDFlashRunner
+
+                        _emit("drafter", 92, "Loading DFlash-2 block-diffusion drafter...")
+                        dflash2_obj = DFlash2Drafter.from_nvfp4(
+                            assistant_path, cos=dec.cos, sin=dec.sin, device=device, vram_guard=guard
+                        )
+                        dflash2_runner = MuseGlimmerDFlashRunner(
+                            dec, dflash2_obj, use_cuda_graphs=bool(cuda_graphs), prompt_lookup=bool(prompt_lookup)
+                        )
+                tokenizer = _resolve_tokenizer(path, tokenizer_path)
+
+            elif family == "mistral5":
+                from radan_engine.mistral5_decode import Mistral5Decoder, Mistral5MTPRunner
+
+                if weights in ("auto", "native", "mxfp4_mxfp8"):
+                    weights = "mxfp4_mxfp8"
+                else:
+                    raise ValueError(f"Mistral 5 Nano runs MXFP4 experts + MXFP8 dense (got weights={weights!r})")
+                has_mtp = bool(cfg.get("mtp"))
+                if draft == "auto":
+                    draft = "none"
+                if k is None:
+                    k = 3 if draft != "none" else 0
+                _emit("weights", 25, "Loading Mistral 5 Nano 95B (tiered MXFP4/MXFP8)...")
+                with torch.inference_mode():
+                    dec = Mistral5Decoder.from_mistral_dir(
+                        path, max_len=max_context, device=device,
+                        vram_guard=guard, progress_cb=progress_cb, cancel_check=cancel_check,
+                    )
+                    if draft in ("mtp", "adaptive") and dec.mtp_block is not None:
+                        _emit("drafter", 88, f"Attaching MTP-{k} speculative block...")
+                        mistral5_mtp = Mistral5MTPRunner(dec, mtp_depth=k or 3)
+                tokenizer = _resolve_tokenizer(path, tokenizer_path)
+
+            elif family == "inkling2":
+                from radan_engine.inkling2_decode import Inkling2LoopedDecoder
+
+                if weights in ("auto", "native", "nvfp4", "nvfp4_mxfp8"):
+                    weights = "nvfp4_mxfp8"
+                else:
+                    raise ValueError(f"Inkling 2 runs native NVFP4/MXFP8 weights (got weights={weights!r})")
+                has_mtp = (p / "mtp.safetensors").exists()
+                if draft == "auto":
+                    draft = "adaptive" if has_mtp else "none"
+                if k is None:
+                    k = 7 if draft in ("adaptive", "dspark") else 0
+                _emit("weights", 25, "Loading Inkling 2 NVFP4 weights...")
+                with torch.inference_mode():
+                    dec = Inkling2LoopedDecoder.from_pretrained(
+                        path, max_context=max_context, kv_mode=eff_kv, device=device, vram_ceiling_gb=vram_ceiling_gb
+                    )
+                    _chk_cancel()
+                    if draft in ("adaptive", "dspark"):
+                        if not has_mtp:
+                            raise FileNotFoundError(f"mtp.safetensors missing in {path} for DSpark draft={draft!r}")
+                        from radan_engine.dspark_mtp import Inkling2DSparkDrafter, Inkling2DSparkRunner
+
+                        _emit("drafter", 78, "Loading DSpark 1-layer drafter...")
+                        dr_kv = "bf16" if max_context <= 32768 else "int8"
+                        dspark_drafter = Inkling2DSparkDrafter.from_pretrained(
+                            dec, path, max_context=max_context, kv_mode=dr_kv, head_mode="q8",
+                            draft_window=draft_window, vram_guard=guard,
+                        )
+                        dspark_runner = Inkling2DSparkRunner(dec, dspark_drafter)
+                tokenizer = _resolve_tokenizer(path, tokenizer_path)
+
+            elif family == "qwen4_moe" and (p.is_file() or p.suffix.lower() == ".gguf"):
+                from radan_engine.qwen4_decode import Qwen4MoeDecoder
+
+                if weights in ("auto", "native", "nvfp4", "fp8_row", "nvfp4_fp8"):
+                    dense_q = "fp8_row"
+                    weights = "gguf_nvfp4_fp8"
+                elif weights in ("nvfp4_bf16", "bf16"):
+                    dense_q = "bf16"
+                    weights = "gguf_nvfp4_bf16"
+                else:
+                    raise ValueError(f"Qwen4-35B-A3B GGUF runs NVFP4 experts + FP8/BF16 dense (got weights={weights!r})")
+                has_mtp = int(cfg.get("qwen4exp.nextn_predict_layers", 0)) > 0
+                if draft == "auto":
+                    draft = "adaptive" if has_mtp else "none"
+                if k is None:
+                    k = 3 if draft != "none" else 0
+                with torch.inference_mode():
+                    dec = Qwen4MoeDecoder.from_gguf(
+                        path, max_len=max_context, device=device, kv_mode=eff_kv,
+                        vram_guard=guard, load_mtp=(draft != "none" and has_mtp), dense_quant=dense_q,
+                        progress_cb=progress_cb, cancel_check=cancel_check,
+                    )
+                    dec.compile_step(bool(cuda_graphs))
+                    mtp_obj = dec._mtp_head
+                fallback_tok = Path(r"G:\models\RadixArk\Qwen4-35B-A3B-NVFP4\tokenizer-compat")
+                tokenizer = _resolve_tokenizer(path, tokenizer_path)
+                if tokenizer is None and tokenizer_path is None and fallback_tok.is_dir():
+                    tokenizer = _resolve_tokenizer(fallback_tok, None)
+
+            elif family == "qwen4_moe":
+                from radan_engine.qwen4_decode import Qwen4MoeDecoder
+
+                if weights in ("auto", "native", "nvfp4", "fp8_row", "nvfp4_fp8"):
+                    dense_q = "fp8_row"
+                    weights = "nvfp4_fp8"
+                elif weights in ("nvfp4_bf16", "bf16"):
+                    dense_q = "bf16"
+                    weights = "nvfp4_bf16"
+                else:
+                    raise ValueError(f"Qwen4-35B-A3B runs native ModelOpt NVFP4 weights (got weights={weights!r})")
+                tc = cfg.get("text_config", cfg)
+                has_mtp = int(tc.get("mtp_num_hidden_layers", 0)) > 0
+                if draft == "auto":
+                    draft = "adaptive" if has_mtp else "none"
+                if k is None:
+                    k = 3 if draft != "none" else 0
+                with torch.inference_mode():
+                    dec = Qwen4MoeDecoder.from_nvfp4(
+                        path, max_len=max_context, device=device, kv_mode=eff_kv,
+                        vram_guard=guard, load_mtp=(draft != "none" and has_mtp), dense_quant=dense_q,
+                        progress_cb=progress_cb, cancel_check=cancel_check,
+                    )
+                    dec.compile_step(bool(cuda_graphs))
+                    mtp_obj = dec._mtp_head
+                tok_dir = p / "tokenizer-compat"
+                tokenizer = _resolve_tokenizer(tok_dir if tok_dir.is_dir() else path, tokenizer_path)
+
+            elif family == "qwen35" and not (p.is_file() or p.suffix.lower() == ".gguf") and _is_modelopt_nvfp4(cfg, p):
+                from radan_engine.qwen35_decode import Qwen35Decoder
+
+                if weights in ("auto", "native", "nvfp4"):
+                    weights = "nvfp4_fp8"
+                else:
+                    raise ValueError(f"Qwen3.5/3.8 ModelOpt NVFP4 runs native NVFP4/FP8 weights (got weights={weights!r})")
+                tc = cfg.get("text_config", cfg)
+                has_mtp = int(tc.get("mtp_num_hidden_layers", 0)) > 0 or (p / "model_mtp.safetensors").exists()
+                if draft == "auto":
+                    draft = "adaptive" if has_mtp else "none"
+                if k is None:
+                    k = 4 if draft != "none" else 0
+                _emit("weights", 25, "Loading Qwen3.5/3.8 NVFP4 weights...")
+                with torch.inference_mode():
+                    dec = Qwen35Decoder.from_nvfp4(path, max_len=max_context, device=device, kv_mode=eff_kv, vram_guard=guard)
+                    _chk_cancel()
+                    dec.compile_step(bool(cuda_graphs))
+                    if draft in ("adaptive", "mtp", "tree") and has_mtp:
+                        from radan_engine.mtp_spec import MTPLayer
+
+                        _emit("drafter", 78, "Loading MTP speculative head...")
+                        mtp_obj = MTPLayer(dec, path, head="dec")
+                tokenizer = _resolve_tokenizer(path, tokenizer_path)
+
+            elif family == "qwen35" and (p.is_file() or p.suffix.lower() == ".gguf"):
+                from radan_engine.qwen35_decode import Qwen35Decoder
+
+                if weights == "auto":
+                    weights = "native"
+                has_mtp = int(cfg.get("qwen35.nextn_predict_layers", 0)) > 0
+                if draft == "auto":
+                    draft = "adaptive" if has_mtp else "none"
+                if k is None:
+                    k = 4 if draft != "none" else 0
+                _emit("weights", 25, "Loading Qwen3.5 GGUF weights...")
+                with torch.inference_mode():
+                    dec = Qwen35Decoder.from_gguf(path, max_len=max_context, device=device, kv_mode=eff_kv, vram_guard=guard)
+                    _chk_cancel()
+                    dec.compile_step(bool(cuda_graphs))
+                    if draft in ("adaptive", "mtp", "tree") and has_mtp:
+                        from radan_engine.mtp_spec import MTPLayer
+
+                        _emit("drafter", 78, "Loading MTP speculative head...")
+                        mtp_obj = MTPLayer.from_gguf(dec, path)
+                tokenizer = _resolve_tokenizer(path, tokenizer_path)
+
+            else:
+                # HF directory checkpoints: qwen3, gemma (dense), qwen35 (packed INT4/BF16)
+                from transformers import AutoModelForCausalLM, AutoTokenizer
+
+                from radan_engine.gemma4_decode import make_decoder
+
+                _emit("weights", 25, f"Loading HF {family} checkpoint weights...")
+                if _is_packed(cfg):
+                    from radan_engine.quant.packed import load_packed
+
+                    model, tokenizer, _ = load_packed(path, device, torch.bfloat16)
+                else:
+                    tokenizer = AutoTokenizer.from_pretrained(path)
+                    model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16).to(device).eval()
+                _chk_cancel()
+                tokenizer = _resolve_tokenizer(path, tokenizer_path, existing=tokenizer)
+                if weights == "auto":
+                    weights = "native" if family == "qwen35" else "q8"
+                if draft == "auto":
+                    draft = {"qwen3": "none", "gemma": "none", "qwen35": "adaptive"}[family]
+                if k is None:
+                    k = {"int4": 6, "mtp": 4, "adaptive": 4, "tree": 7}.get(draft, 0)
+                _emit("kv_cache", 70, f"Allocating {eff_kv.upper()} KV cache & packing weights...")
+                with torch.inference_mode():
+                    dec = make_decoder(model, max_context)
+                    dec.attn_impl, dec.rope_impl, dec.step_attn = "fast", "fused", "cudnn"
+                    if family == "qwen3":
+                        if draft == "int4" and draft_codes:
+                            dec.load_int4_codes(draft_codes)
+                        elif draft == "int4":
+                            dec.quantize_int4(group=32, method="rtn", clip=True)
+                        if weights == "q8":
+                            dec.quantize_q8_target()
+                    elif family == "gemma":
+                        if draft not in ("none",):
+                            raise ValueError("Gemma 4 dense: no exact draft (its INT4 self-draft flips tokens); use draft='none'")
+                        if weights == "q8":
+                            dec.quantize_q8_target(model, draft=False)
+                    elif family == "qwen35":
+                        if weights == "q8":
+                            raise ValueError("Qwen3.5 / 3.8: the engine runs the checkpoint's own INT4 weights (weights='native')")
+                        if eff_kv != "bf16":
+                            dec.set_kv(eff_kv)
+                    _emit("warmup", 88, "Capturing CUDA decode graph...")
+                    dec.compile_step(bool(cuda_graphs))
+                tc = cfg.get("text_config", cfg)
+                native = tc.get("max_position_embeddings") if family == "qwen3" else None
+                if family == "qwen35" and draft in ("adaptive", "mtp", "tree"):
+                    from radan_engine.mtp_spec import MTPLayer
+
+                    _emit("drafter", 78, "Loading MTP speculative head...")
+                    with torch.inference_mode():
+                        mtp_obj = MTPLayer(dec, path, head="int4")
+
+            _chk_cancel()
+            eng = cls(
+                model, tokenizer, dec, family, path, weights, draft, k, native,
+                vram_guard=guard, kv_mode=eff_kv, draft_window=draft_window,
+                cuda_graphs=cuda_graphs, warmup=warmup,
+                prefix_cache=prefix_cache, prompt_lookup=prompt_lookup, adaptive_k=adaptive_k,
+            )
+            eng._mtp = mtp_obj
+            eng._assistant = asst_obj
+            eng._dspark = dspark_runner
+            eng._dspark_drafter = dspark_drafter
+            eng._dflash2 = dflash2_obj
+            eng._dflash2_runner = dflash2_runner
+            eng._mistral5_mtp = mistral5_mtp
+            if family == "qwen4_moe" and dec.dev.type == "cuda" and max_context >= 64 and (mtp_obj is not None or prefix_cache or prompt_lookup or cuda_graphs):
+                from radan_engine.qwen4_decode import Qwen4MTPSpecRunner
+
+                k_cap = max(3 if prompt_lookup else 1, k or 0)
+                with torch.inference_mode():
+                    runner = Qwen4MTPSpecRunner(dec, mtp_obj, k_max=k_cap)
+                    eng._qwen4_runner = runner
+                    if warmup and cuda_graphs:
+                        _emit("warmup", 85, "Warming M=32 prefill Triton kernels...")
+                        runner.prefill_long(torch.zeros((32,), dtype=torch.long, device=dec.dev), chunk=32)
+                        _chk_cancel()
+                        _emit("warmup", 93, f"Capturing step & verify CUDA graphs (k={k_cap})...")
+                        runner.warmup_graphs(p0=32, k=k_cap)
+                        dec.conv_state.zero_()
+                        dec.rec_state.zero_()
+                        dec.ple_conv_state.zero_()
+                        dec.ple_token_hist.fill_(dec.ple_eos_id)
+                        dec.idx_state.zero_()
+                        if mtp_obj is not None:
+                            mtp_obj.idx_state.zero_()
+                        torch.cuda.synchronize()
+            elif family == "mistral5" and warmup and cuda_graphs and dec._use_uva_graphs:
+                with torch.inference_mode():
+                    _emit("warmup", 93, "Capturing Mistral 5 CUDA graphs...")
+                    dec.warmup_graphs(include_m4=(mistral5_mtp is not None and mistral5_mtp.mtp_depth == 3))
+                    if mistral5_mtp is not None:
+                        mistral5_mtp._capture_mtp_graph()
+                    dec.clear_kv()
+                    dec._expert_freq.zero_()
                     torch.cuda.synchronize()
-        guard.assert_no_spill("engine_load")
-        return eng
+            _chk_cancel()
+            _emit("verify", 98, "Verifying VRAM ceiling & allocator headroom...")
+            if dec.dev.type == "cuda":
+                torch.cuda.empty_cache()
+            guard.assert_no_spill("engine_load")
+            return eng
+        except BaseException:
+            release_gpu_objects(eng, dec, mtp_obj, asst_obj, dspark_runner, dspark_drafter, dflash2_obj, dflash2_runner, mistral5_mtp, model, runner)
+            eng = None
+            dec = None
+            model = None
+            mtp_obj = None
+            asst_obj = None
+            dspark_runner = None
+            dspark_drafter = None
+            dflash2_obj = None
+            dflash2_runner = None
+            mistral5_mtp = None
+            runner = None
+            raise
 
     # ---- generation -------------------------------------------------------------------------------
     def encode_messages(
@@ -563,12 +726,13 @@ class Engine:
                 text = text.replace("Reasoning effort is set to high.", f"Reasoning effort is set to {reasoning_effort}.")
                 if reasoning_effort == "off" and text.rstrip().endswith("<think>"):
                     text = text.rstrip() + "\n</think>\n"
-            ids = self.tokenizer(text, add_special_tokens=False)["input_ids"]
+            ids = self.tokenizer(text, add_special_tokens=False)["input_ids"] if callable(self.tokenizer) else self.tokenizer.encode(text, add_special_tokens=False)
         else:
             parts = [f"{str(m.get('role', 'user')).capitalize()}:\n{m['content']}" for m in norm_msgs]
             if add_generation_prompt:
                 parts.append("Assistant:\n")
-            ids = self.tokenizer("\n\n".join(parts))["input_ids"]
+            joined = "\n\n".join(parts)
+            ids = self.tokenizer(joined)["input_ids"] if callable(self.tokenizer) else self.tokenizer.encode(joined)
         return torch.tensor(ids, dtype=torch.long, device=self.dec.dev)
 
     def encode(self, prompt, chat: bool = False) -> torch.Tensor:
@@ -579,7 +743,7 @@ class Engine:
                 raise ValueError("no tokenizer loaded; pass token IDs or tokenizer_path=... to Engine.load")
             if chat:
                 return self.encode_messages([{"role": "user", "content": prompt}])
-            ids = self.tokenizer(prompt)["input_ids"]
+            ids = self.tokenizer(prompt)["input_ids"] if callable(self.tokenizer) else self.tokenizer.encode(prompt)
         else:
             ids = list(prompt)
         return torch.tensor(ids, dtype=torch.long, device=self.dec.dev)
@@ -677,7 +841,80 @@ class Engine:
         prefix_hit_tokens = 0
         lookup_drafted = 0
         lookup_accepted = 0
-        if self.family == "inkling2" and use in ("adaptive", "dspark") and self._dspark is not None:
+        if self.family == "muse_glimmer":
+            t_p0 = time.perf_counter()
+            if use in ("dflash2", "adaptive") and self._dflash2_runner is not None:
+                self._dflash2_runner.use_cuda_graphs = self.cuda_graphs
+                self._dflash2_runner.prompt_lookup = self.prompt_lookup
+                toks, st = self._dflash2_runner.generate(
+                    ids, max_new_tokens=n,
+                    on_token=((lambda tk: on_tokens([tk])) if on_tokens is not None else None),
+                )
+                streamed_live = on_tokens is not None
+                total_s = time.perf_counter() - t_p0
+                prefill_s = 0.0
+                ms = total_s * 1000.0
+                made = max(0, len(toks) - 1)
+                tps = (1000.0 * made / ms) if ms > 0 else float("nan")
+                acc = float(st["accept_rate"])
+                lookup_accepted = int(st.get("lookup_hits", 0))
+            else:
+                use = "none"
+                toks = self.dec.generate(
+                    ids, max_new_tokens=n, use_cuda_graphs=self.cuda_graphs,
+                    on_token=((lambda tk: on_tokens([tk])) if on_tokens is not None else None),
+                )
+                streamed_live = on_tokens is not None
+                total_s = time.perf_counter() - t_p0
+                prefill_s = 0.0
+                ms = total_s * 1000.0
+                made = max(0, len(toks) - 1)
+                tps = (1000.0 * made / ms) if ms > 0 else float("nan")
+                acc = None
+        elif self.family == "mistral5":
+            t_p0 = time.perf_counter()
+            t_first: list[float] = []
+
+            def _on_tok(tk: int) -> None:
+                if not t_first:
+                    t_first.append(time.perf_counter())
+                if on_tokens is not None:
+                    on_tokens([tk])
+
+            if use in ("mtp", "adaptive") and self._mistral5_mtp is not None:
+                toks, st = self._mistral5_mtp.generate(
+                    ids, max_new_tokens=n,
+                    use_cuda_graphs=self.cuda_graphs,
+                    auto_promote=True,
+                    stop_tokens=eos_set or None,
+                    stop_event=stop_event,
+                    on_token=_on_tok,
+                )
+                acc = float(st["accept_rate"])
+                prefill_s = float(st.get("prefill_s", 0.0))
+                ms = float(st.get("decode_s", 0.0)) * 1000.0
+            else:
+                use = "none"
+                toks = self.dec.generate(
+                    ids, max_new_tokens=n,
+                    use_cuda_graphs=self.cuda_graphs,
+                    auto_promote=True,
+                    stop_tokens=eos_set or None,
+                    stop_event=stop_event,
+                    on_token=_on_tok,
+                )
+                acc = None
+                t_end = time.perf_counter()
+                if t_first:
+                    prefill_s = t_first[0] - t_p0
+                    ms = (t_end - t_first[0]) * 1000.0
+                else:
+                    prefill_s = t_end - t_p0
+                    ms = 0.0
+            streamed_live = on_tokens is not None
+            made = max(0, len(toks) - 1)
+            tps = (1000.0 * made / ms) if (ms > 0 and made > 0) else float("nan")
+        elif self.family == "inkling2" and use in ("adaptive", "dspark") and self._dspark is not None:
             if self._dspark_drafter is not None and self._dspark_drafter.draft_window != sparse_win:
                 self._dspark_drafter.set_max_len(self.dec.max_len, draft_window=sparse_win)
                 self._dspark.clear_graphs()

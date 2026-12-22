@@ -28,9 +28,37 @@ LOG2E = 1.4426950408889634
 MODES = {"bf16": 0, "int8": 1, "int4": 2}
 
 
+@triton.jit
+def _kv_write_int8_kern(
+    k_src, v_src, pos_ptr, k_dst, v_dst, ks_dst, vs_dst,
+    NKV, L_CAP,
+    sk_t, sk_kv, sv_t, sv_kv, s_dst_kv, s_dst_n, ss_dst_kv, ss_dst_n,
+    D: tl.constexpr, GS: tl.constexpr, G: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    t = pid // NKV
+    kv = pid % NKV
+    pos = tl.load(pos_ptr + t)
+    d = tl.arange(0, D)
+    kf = tl.load(k_src + t * sk_t + kv * sk_kv + d).to(tl.float32)
+    vf = tl.load(v_src + t * sv_t + kv * sv_kv + d).to(tl.float32)
+    kb = tl.reshape(kf, (G, GS))
+    vb = tl.reshape(vf, (G, GS))
+    ks = tl.maximum(tl.max(tl.abs(kb), axis=1) / 127.0, 1e-12)
+    vs = tl.maximum(tl.max(tl.abs(vb), axis=1) / 127.0, 1e-12)
+    kq = tl.clamp(tl.extra.cuda.libdevice.rint(kb / ks[:, None]), -127.0, 127.0).to(tl.int8)
+    vq = tl.clamp(tl.extra.cuda.libdevice.rint(vb / vs[:, None]), -127.0, 127.0).to(tl.int8)
+    dst_off = kv * s_dst_kv + pos * s_dst_n + d
+    ss_off = kv * ss_dst_kv + pos * ss_dst_n + tl.arange(0, G)
+    tl.store(k_dst + dst_off, tl.reshape(kq, (D,)))
+    tl.store(v_dst + dst_off, tl.reshape(vq, (D,)))
+    tl.store(ks_dst + ss_off, ks.to(tl.float16))
+    tl.store(vs_dst + ss_off, vs.to(tl.float16))
+
+
 def _configs():
     return [triton.Config({"BLOCK_N": bn}, num_warps=w, num_stages=st)
-            for bn in (32, 64, 128) for w in (4, 8) for st in (1, 2, 3)]
+            for bn in (64,) for w in (4, 8) for st in (1, 2, 3)]
 
 
 def _prune(configs, named_args, **kw):
@@ -99,6 +127,12 @@ def _attn_split(Q, K, V, KS, VS, POS0, O, MX, LS,
     hi_lim = pos0 + T                                  # keys < hi_lim exist
     start = sp * SPLIT
     end = tl.minimum(start + SPLIT, hi_lim)
+    if start >= end:
+        rows_e = rb * ROWS + tl.arange(0, ROWS)
+        rmask_e = rows_e < ROWS_TOTAL
+        tl.store(MX + kv * sm_kv + sp * sm_s + rows_e, tl.full([ROWS], float("-inf"), dtype=tl.float32), mask=rmask_e)
+        tl.store(LS + kv * sm_kv + sp * sm_s + rows_e, tl.zeros([ROWS], dtype=tl.float32), mask=rmask_e)
+        return
     d = tl.arange(0, HALF)
     q_lo = tl.load(Q + kv * sq_kv + rows[:, None] * sq_r + d[None, :], mask=rmask[:, None], other=0.0)
     q_hi = tl.load(Q + kv * sq_kv + rows[:, None] * sq_r + HALF + d[None, :], mask=rmask[:, None], other=0.0)
@@ -176,6 +210,12 @@ def _attn_tree_split(Q, K, V, KS, VS, POS0, TM, O, MX, LS,
     hi_lim = pos0 + T
     start = sp * SPLIT
     end = tl.minimum(start + SPLIT, hi_lim)
+    if start >= end:
+        rows_e = rb * ROWS + tl.arange(0, ROWS)
+        rmask_e = rows_e < ROWS_TOTAL
+        tl.store(MX + kv * sm_kv + sp * sm_s + rows_e, tl.full([ROWS], float("-inf"), dtype=tl.float32), mask=rmask_e)
+        tl.store(LS + kv * sm_kv + sp * sm_s + rows_e, tl.zeros([ROWS], dtype=tl.float32), mask=rmask_e)
+        return
     d = tl.arange(0, HALF)
     q_lo = tl.load(Q + kv * sq_kv + rows[:, None] * sq_r + d[None, :], mask=rmask[:, None], other=0.0)
     q_hi = tl.load(Q + kv * sq_kv + rows[:, None] * sq_r + HALF + d[None, :], mask=rmask[:, None], other=0.0)
@@ -217,8 +257,9 @@ def _attn_merge(O, MX, LS, OUT, NS, so_kv, so_s, so_r, sm_kv, sm_s, sout_kv, sou
         sc = c0 + tl.arange(0, CH)
         cmask = sc < NS
         mc = tl.load(MX + kv * sm_kv + sc * sm_s + r, mask=cmask, other=float("-inf"))
-        wc = tl.where(mc == float("-inf"), 0.0, tl.exp2(mc - mx))
-        o = tl.load(O + kv * so_kv + sc[:, None] * so_s + r * so_r + d[None, :], mask=cmask[:, None], other=0.0)
+        active = cmask & (mc != float("-inf"))
+        wc = tl.where(active, tl.exp2(mc - mx), 0.0)
+        o = tl.load(O + kv * so_kv + sc[:, None] * so_s + r * so_r + d[None, :], mask=active[:, None], other=0.0)
         acc += tl.sum(o * wc[:, None], 0)
     tl.store(OUT + kv * sout_kv + r * sout_r + d, (acc / denom).to(tl.bfloat16))
 
@@ -292,6 +333,21 @@ class KVStore:
             self.k[j].index_copy_(1, pos_idx, k.transpose(0, 1).to(torch.bfloat16))
             self.v[j].index_copy_(1, pos_idx, v.transpose(0, 1).to(torch.bfloat16))
             return
+        if self.mode == "int8" and k.is_cuda and k.shape[0] <= 64:
+            T = k.shape[0]
+            kc = k if k.stride(2) == 1 else k.contiguous()
+            vc = v if v.stride(2) == 1 else v.contiguous()
+            _kv_write_int8_kern[(T * self.kv,)](
+                kc, vc, pos_idx if pos_idx.is_contiguous() else pos_idx.contiguous(),
+                self.k[j], self.v[j], self.ks[j], self.vs[j],
+                self.kv, self.L,
+                kc.stride(0), kc.stride(1),
+                vc.stride(0), vc.stride(1),
+                self.k[j].stride(0), self.k[j].stride(1),
+                self.ks[j].stride(0), self.ks[j].stride(1),
+                D=self.D, GS=self.GS, G=self.D // self.GS, num_warps=2,
+            )
+            return
         kc, kss = self._quant(k)
         vc, vss = self._quant(v)
         self.k[j].index_copy_(1, pos_idx, kc.transpose(0, 1))
@@ -341,7 +397,9 @@ class KVStore:
                                torch.empty(self.kv, rows, D, device=self.dev, dtype=torch.bfloat16))
         O, MX, LS, OUT = self._bufs[key]
         K, V, KS, VS = self.k[j], self.v[j], self.ks[j], self.vs[j]
-        R = 16 if T <= 16 or rows <= 16 or D > 256 else 32
+        R = 16 if rows <= 16 or D > 256 else 32
+        if rows >= 64 and D <= 128:
+            R = 32
         rb = -(-rows // R)
         _attn_split[(self.kv, self.ns, rb)](
             qr, K, V, KS, VS, pos0, O, MX, LS,

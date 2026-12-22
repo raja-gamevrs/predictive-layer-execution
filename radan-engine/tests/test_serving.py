@@ -754,3 +754,136 @@ def test_per_model_optimal_profiles_and_lever_roundtrip(tmp_path: Path):
         srv.server_close()
         rt.unload_model()
 
+
+def test_load_progress_error_cleanup_cancel_and_external_vram(tmp_path: Path):
+    import pytest
+    from radan_engine.vram import LoadCancelledError
+
+    # 1. Missing shard detection in scan_models + planner
+    _write_mock_gguf(tmp_path / "split" / "HalfModel-00001-of-00002.gguf", {"general.architecture": "qwen4moe"})
+    scanned = scan_models(tmp_path)
+    half = next(m for m in scanned if m.name == "HalfModel")
+    assert half.shards == 2 and half.missing_shards == 1
+    assert any("missing 1 of 2" in n.lower() for n in half.scan_notes)
+
+    hw_busy = {
+        "has_cuda": True,
+        "gpu_name": "NVIDIA GeForce RTX 5090",
+        "vram_total_gb": 31.82,
+        "vram_used_gb": 18.4,
+        "vram_free_gb": 13.42,
+        "vram_other_gb": 13.4,
+        "ram_total_gb": 63.78,
+        "ram_available_gb": 50.0,
+        "cpu_cores": 24,
+    }
+    q4_model = {"id": "RadixArk/Qwen4-35B-A3B-NVFP4", "family": "qwen4_moe", "format": "nvfp4", "size_gb": 43.66, "has_mtp": True, "supports_batched": True}
+    pl_half = plan_model_run(half, recommend_config(half, hw_busy, goal="speed")["config"], hw_busy)
+    assert pl_half["fit"]["level"] == "exceeds"
+
+    # 2. Live external GPU VRAM accounting flips fit to exceeds when another app holds 13.4 GiB
+    pl_busy = plan_model_run(q4_model, recommend_config(q4_model, hw_busy, goal="speed")["config"], hw_busy)
+    assert pl_busy["memory"]["other_vram_gb"] == 13.4
+    assert pl_busy["fit"]["level"] == "exceeds"
+    assert any("External GPU apps" in w for w in pl_busy["fit"]["warnings"])
+
+    # 3. Failed load clears model_id, sets failed_model_id + error stage; unload clears it cleanly
+    def _fail_factory(**kw):
+        raise RuntimeError("VRAM ceiling breached (simulated)")
+
+    rt_err = ServingRuntime(models_dir=tmp_path, backend_factory=_fail_factory, config_store=RadanConfigStore(tmp_path / "cfg_err.json"))
+    with pytest.raises(RuntimeError, match="VRAM ceiling breached"):
+        rt_err.load_model("split/HalfModel", mode="single")
+    st_err = rt_err.status()
+    assert st_err["state"] == "error"
+    assert st_err["model_id"] is None
+    assert st_err["failed_model_id"] == "split/HalfModel"
+    assert st_err["load_progress"]["stage"] == "error"
+    assert st_err["load_progress"]["failed_model"] == "split/HalfModel"
+    rt_err.unload_model()
+    assert rt_err.status()["state"] == "idle" and rt_err.status()["failed_model_id"] is None
+
+    # 4. Async mid-load cancellation + successful 7-stage completion
+    started = threading.Event()
+    gate = threading.Event()
+    tok = MockTokenizer()
+
+    def _cancellable_factory(**kw):
+        started.set()
+        gate.wait(timeout=3.0)
+        return {"engine": MockSingleEngine(tok), "tokenizer": tok, "family": "qwen4_moe", "kv_mode": "bf16", "model_id": kw["model_spec"]}
+
+    rt_ok = ServingRuntime(models_dir=tmp_path, backend_factory=_cancellable_factory, config_store=RadanConfigStore(tmp_path / "cfg_ok.json"))
+    assert rt_ok.load_model_async(model_spec="split/HalfModel", mode="single") is True
+    assert started.wait(timeout=2.0)
+    st_mid = rt_ok.status()
+    assert st_mid["state"] == "loading"
+    assert st_mid["model_id"] is None
+    assert st_mid["load_progress"]["target_model"] == "split/HalfModel"
+    assert len(st_mid["load_progress"]["stages"]) == 7
+
+    # Cancel mid-load via unload_model
+    gate.set()
+    rt_ok.unload_model()
+    st_idle = rt_ok.status()
+    assert st_idle["state"] == "idle" and st_idle["model_id"] is None
+
+    # Clean ready transition marks all 7 stages done & 100%
+    st_ready = rt_ok.load_model("split/HalfModel", mode="single")
+    assert st_ready["state"] == "ready"
+    assert st_ready["load_progress"]["percent"] == 100
+    assert all(s["status"] == "done" for s in st_ready["load_progress"]["stages"])
+    rt_ok.unload_model()
+
+    # LoadCancelledError during load cleanly leaves state idle
+    def _cancel_exc_factory(**kw):
+        raise LoadCancelledError("cancelled")
+
+    rt_ce = ServingRuntime(models_dir=tmp_path, backend_factory=_cancel_exc_factory, config_store=RadanConfigStore(tmp_path / "cfg_ce.json"))
+    with pytest.raises(LoadCancelledError):
+        rt_ce.load_model("split/HalfModel", mode="single")
+    assert rt_ce.status()["state"] == "idle" and rt_ce.status()["model_id"] is None
+
+
+def test_sse_keepalive_heartbeat_during_slow_prefill(tmp_path: Path):
+    tok = MockTokenizer()
+
+    class _SlowPrefillEngine(MockSingleEngine):
+        def generate(self, prompt, max_new_tokens=16, stop_at_eos=True, on_tokens=None, stop_event=None):
+            time.sleep(2.3)
+            return super().generate(prompt, max_new_tokens=max_new_tokens, stop_at_eos=stop_at_eos, on_tokens=on_tokens, stop_event=stop_event)
+
+    _write_mock_gguf(tmp_path / "unsloth" / "SlowMock.gguf", {"general.architecture": "qwen4moe"})
+    rt = ServingRuntime(
+        models_dir=tmp_path,
+        backend_factory=lambda **kw: {"engine": _SlowPrefillEngine(tok), "tokenizer": tok, "family": "qwen4_moe", "kv_mode": "bf16", "model_id": kw["model_spec"]},
+        config_store=RadanConfigStore(tmp_path / "cfg_ka.json"),
+    )
+    rt.load_model("unsloth/SlowMock", mode="single")
+    srv = RadanHTTPServer(("127.0.0.1", 0), rt)
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        c, _, raw_sse = _http_call(
+            f"{base}/v1/chat/completions",
+            method="POST",
+            body={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "stream": True},
+        )
+        assert c == 200
+        raw_text = raw_sse.decode("utf-8") if isinstance(raw_sse, (bytes, bytearray)) else str(raw_sse)
+        assert ": keep-alive" in raw_text
+        assert "data: [DONE]" in raw_text
+        data_objs = [
+            json.loads(line[5:].strip())
+            for line in raw_text.splitlines()
+            if line.startswith("data:") and line[5:].strip() != "[DONE]"
+        ]
+        assert any(o.get("x_radan") for o in data_objs)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        rt.unload_model()
+
+
+

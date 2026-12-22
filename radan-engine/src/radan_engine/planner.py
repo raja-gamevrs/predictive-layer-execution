@@ -14,6 +14,8 @@ from radan_engine.vram import GIB, estimate_kv_bytes, vram_stats
 # Full-attention KV geometry per model family: (n_full_layers, n_kv_heads, head_dim)
 _FAMILY_KV_GEOM: dict[str, tuple[int, int, int]] = {
     "qwen4_moe": (11, 2, 256),
+    "muse_glimmer": (13, 2, 128),
+    "mistral5": (8, 1, 256),
     "qwen35": (16, 4, 256),
     "bonsai25": (16, 4, 256),
     "gemma4_moe": (5, 2, 512),
@@ -76,6 +78,8 @@ def detect_hardware(device: int = 0) -> dict[str, Any]:
         "vram_total_gb": round(float(vs["total_gb"]), 2),
         "vram_used_gb": round(float(vs["used_gb"]), 2),
         "vram_free_gb": round(float(vs["free_gb"]), 2),
+        "vram_torch_reserved_gb": round(float(vs.get("torch_reserved_gb", 0.0)), 2),
+        "vram_other_gb": round(float(vs.get("external_vram_gb", max(0.0, vs["used_gb"] - vs.get("torch_reserved_gb", 0.0)))), 2),
         "ram_total_gb": ram_total,
         "ram_available_gb": ram_avail,
         "cpu_cores": os.cpu_count() or 1,
@@ -114,7 +118,15 @@ def get_supported_levers(model: Any) -> dict[str, Any]:
 
     modes = ["single", "tri", "boxed"] if supports_batched else ["single"]
 
-    if family == "qwen4_moe":
+    if family == "muse_glimmer":
+        draft_options = ["auto", "dflash2", "adaptive", "none"] if assistant_path else ["none"]
+        weight_options = ["auto", "nvfp4_w4a4", "nvfp4_w4a16"]
+        k_max = 15 if assistant_path else 0
+    elif family == "mistral5":
+        draft_options = ["auto", "mtp", "none"] if has_mtp else ["none"]
+        weight_options = ["auto", "mxfp4_mxfp8"]
+        k_max = 3 if has_mtp else 0
+    elif family == "qwen4_moe":
         draft_options = ["auto", "adaptive", "mtp", "none"] if has_mtp else ["none"]
         weight_options = ["auto", "nvfp4_fp8", "nvfp4_bf16"]
         k_max = 3 if (has_mtp or size_gb <= 45.0) else 3
@@ -151,10 +163,10 @@ def get_supported_levers(model: Any) -> dict[str, Any]:
         "kv_options": ["auto", "bf16", "int8", "int4"],
         "k_max": k_max,
         "supports_cuda_graphs": True,
-        "supports_warmup": family == "qwen4_moe",
-        "supports_prefix_cache": family == "qwen4_moe",
-        "supports_prompt_lookup": family == "qwen4_moe",
-        "supports_adaptive_k": bool(has_mtp or assistant_path or family == "inkling2"),
+        "supports_warmup": family in ("qwen4_moe", "muse_glimmer"),
+        "supports_prefix_cache": family in ("qwen4_moe", "muse_glimmer"),
+        "supports_prompt_lookup": family in ("qwen4_moe", "muse_glimmer"),
+        "supports_adaptive_k": bool(has_mtp or assistant_path or family in ("inkling2", "muse_glimmer")),
         "supports_draft_window": family in ("inkling2", "bonsai25", "qwen35", "gemma4_moe"),
         "supports_batched": supports_batched,
     }
@@ -163,6 +175,10 @@ def get_supported_levers(model: Any) -> dict[str, Any]:
 def _default_k_for(family: str, draft: str, max_context: int, has_spec: bool) -> int:
     if draft == "none" or not has_spec:
         return 0
+    if family == "muse_glimmer":
+        return 15 if draft in ("dflash2", "adaptive") else 0
+    if family == "mistral5":
+        return 3 if draft in ("mtp", "adaptive") else 0
     if family == "qwen4_moe":
         return 3
     if family == "inkling2":
@@ -193,6 +209,78 @@ def get_optimal_profile(
 
     total_vram = float(hw.get("vram_total_gb", 0.0) or 0.0)
     vram_ceiling = _compute_vram_ceiling(total_vram, headroom)
+
+    if family == "mistral5":
+        cfg = {
+            "mode": "single",
+            "batch_size": 1,
+            "tri_budget": 4096,
+            "kv_mode": "int8",
+            "max_context": 131072,
+            "draft": "none",
+            "k": 0,
+            "weights": "mxfp4_mxfp8",
+            "draft_window": None,
+            "vram_ceiling_gb": vram_ceiling,
+            "cuda_graphs": True,
+            "warmup": True,
+            "prefix_cache": False,
+            "prompt_lookup": False,
+            "adaptive_k": False,
+        }
+        return {
+            "title": "Mistral 5 Nano 95B · SM120 Native + Pinned UVA + CUDA Graphs",
+            "rationale": (
+                "95.2B total / ~6.7B active hybrid GDP + Sparse MQA (6.4 KB/tok KV!) + Latent MoE. "
+                "Native sm_120a kernels + zero-mmap pinned UVA RAM + automatic hot-expert VRAM promotion hit "
+                "~109 tok/s plain warm (98.5% VRAM hit), with optional CUDA-graphed MTP-3 (draft=\"mtp\", 0/64 exact)."
+            ),
+            "philosophy_tags": [
+                "Tiered VRAM+RAM MoE",
+                "MXFP4 + MXFP8",
+                "sm_120a Pinned UVA",
+                "SDSA 6.4KB/tok KV",
+                "Auto Hot-Expert",
+            ],
+            "benchmark_range": "108–110 tok/s plain warm · 51–55 tok/s MTP-3 graphed (0/64 exact · sm_120a + pinned UVA)",
+            "config": cfg,
+        }
+
+    if family == "muse_glimmer":
+        has_spec = bool(assistant_path)
+        cfg = {
+            "mode": "single",
+            "batch_size": 1,
+            "tri_budget": 4096,
+            "kv_mode": "int8",
+            "max_context": 131072,
+            "draft": "dflash2" if has_spec else "none",
+            "k": 15 if has_spec else 0,
+            "weights": "nvfp4_w4a4",
+            "draft_window": None,
+            "vram_ceiling_gb": vram_ceiling,
+            "cuda_graphs": True,
+            "warmup": True,
+            "prefix_cache": True,
+            "prompt_lookup": True,
+            "adaptive_k": has_spec,
+        }
+        return {
+            "title": "Muse Glimmer 1.5 · Blackwell NVFP4 + DFlash-2 (B=16)",
+            "rationale": (
+                "Text-only NVFP4 weights (~14.6 GiB, vision tower skipped) with fused QKVG/SwiGLU, split-K SM120 kernels, "
+                "W4A4 prefill, ring-buffer sliding KV (39 layers) + INT8 global KV (13 NoPE layers), and DFlash-2 block-diffusion drafting."
+            ),
+            "philosophy_tags": [
+                "Blackwell NVFP4",
+                "DFlash-2 B=16",
+                "W4A4 Prefill",
+                "Hybrid Ring+INT8 KV",
+                "Prompt Lookup",
+            ],
+            "benchmark_range": "83 tok/s plain · 128–141 conv/prose · 592 struct · 11.1K pp2048 (sm_120a + DFlash-2 B=16)",
+            "config": cfg,
+        }
 
     if family == "qwen4_moe" and size_gb > 45.0:
         cfg = {
@@ -597,6 +685,12 @@ def _estimate_weights_footprint(family: str, fmt: str, size_gb: float, weights: 
         if fmt == "nvfp4":
             return round(21.2 + extra_bf16, 2), 5.8
         return round(19.5 + extra_bf16, 2), 5.8
+    if family == "muse_glimmer":
+        # Text-only NVFP4 weights ~14.6 GiB + ~1.6 GiB swizzled scales (vision tower ~1.6 GiB skipped)
+        return 16.2, 0.4
+    if family == "mistral5":
+        # ~4.5 GiB dense MXFP8 + ~20 GiB VRAM expert cache; ~48 GiB full 512 MXFP4 experts in System RAM
+        return 24.5, 48.0
     if family == "gemma4_moe":
         return (size_gb if size_gb > 0 else 13.5), 0.5
     if family == "bonsai25":
@@ -689,6 +783,16 @@ def _estimate_speed(
             notes.append("Fixed-k (no EMA hysteresis)")
         return round(base, 1), round(base, 1), " · ".join(notes) + " (up to ~255 tok/s on high-accept code/prose)"
 
+    if family == "muse_glimmer":
+        has_df = draft in ("dflash2", "adaptive") and eff_k > 0
+        spd = (141.0 if has_df else 83.2) * graph_mult
+        note = "Muse Glimmer 1.5 sm_120a NVFP4" + (" + DFlash-2 (B=16, up to 592 tok/s struct, 11.1K pp2048)" if has_df else " plain (83 tok/s, 11.1K pp2048)")
+        return round(spd, 1), round(spd, 1), note
+    if family == "mistral5":
+        has_m = draft in ("mtp", "adaptive") and eff_k > 0
+        spd = (36.6 if has_m else 104.6) * graph_mult
+        note = "Mistral 5 Nano 95B sm_120a + UVA" + (" + MTP-3 (0/64 exact)" if has_m else " plain (97.4% VRAM hit, 105 tok/s)")
+        return round(spd, 1), round(spd, 1), note
     if family == "gemma4_moe":
         spd = (276.9 if (draft != "none" and eff_k > 0) else 135.0) * graph_mult
         return round(spd, 1), round(spd, 1), "Single-stream Gemma4 MoE" + (" (CUDA Graphs OFF)" if not cuda_graphs else "")
@@ -748,7 +852,9 @@ def plan_model_run(
 
     drafter_vram = 0.0
     if mode == "single" and draft != "none":
-        if family == "gemma4_moe" and assistant_path:
+        if family == "muse_glimmer" and assistant_path:
+            drafter_vram = 1.8
+        elif family == "gemma4_moe" and assistant_path:
             drafter_vram = 1.8
         elif family == "inkling2" and has_mtp:
             drafter_vram = 0.9
@@ -761,7 +867,9 @@ def plan_model_run(
     kv_ram = 0.0
     if mode == "single":
         kv_vram = estimate_kv_bytes(n_l, nkv, hd, max_context, eff_kv) / GIB
-        if family in ("qwen4_moe", "qwen35", "bonsai25"):
+        if family == "muse_glimmer":
+            kv_vram += 0.08  # 39 sliding-window ring buffers (4096 slots BF16)
+        elif family in ("qwen4_moe", "qwen35", "bonsai25"):
             kv_vram += 0.06  # DeltaNet recurrent state for 1 stream
         overhead_vram = 1.4
     elif mode == "tri":
@@ -775,19 +883,23 @@ def plan_model_run(
         kv_ram = batch_size * (estimate_kv_bytes(n_l, nkv, hd, max_context, eff_kv) / GIB)
         overhead_vram = 2.1 + 0.05 * batch_size
 
-    desktop_vram = 0.8
-    total_vram_est = round(weights_vram + drafter_vram + kv_vram + overhead_vram + desktop_vram, 2)
+    live_other_vram = round(max(0.8, float(hw.get("vram_other_gb", 0.0) or 0.0)), 2)
+    total_vram_est = round(weights_vram + drafter_vram + kv_vram + overhead_vram + live_other_vram, 2)
     total_ram_est = round(weights_ram + kv_ram + 1.5, 2)
 
     vram_total = float(hw.get("vram_total_gb", 0.0) or 0.0)
     ram_total = float(hw.get("ram_total_gb", 0.0) or 0.0)
     ram_avail = float(hw.get("ram_available_gb", 0.0) or 0.0)
+    missing_shards = int(_mget(model, "missing_shards", 0) or 0)
 
     vram_headroom = round(vram_ceiling - total_vram_est, 2)
     ram_headroom = round((ram_avail if ram_avail > 0 else ram_total) - total_ram_est, 2) if ram_total > 0 else 0.0
 
     warnings: list[str] = []
     recommended_fix: dict[str, Any] | None = None
+
+    if missing_shards > 0:
+        warnings.append(f"Incomplete multi-shard checkpoint: missing {missing_shards} shard(s) on disk.")
 
     if family == "qwen4_moe" and mode in ("tri", "boxed") and 24 <= batch_size <= 48:
         warnings.append(
@@ -800,7 +912,10 @@ def plan_model_run(
             f"Checkpoint footprint ({size_gb:.1f} GB) requires ~{weights_vram:.1f} GiB GPU VRAM even in compressed form, exceeding a single {vram_total:.1f} GiB GPU."
         )
 
-    if mode != "single" and (family != "qwen4_moe" or size_gb > 45.0):
+    if missing_shards > 0:
+        level = "exceeds"
+        summary = f"Incomplete multi-shard checkpoint: missing {missing_shards} shard(s) on disk."
+    elif mode != "single" and (family != "qwen4_moe" or size_gb > 45.0):
         level = "exceeds"
         summary = f"Batched {mode} mode is unsupported for {family} ({size_gb:.1f} GB); use mode='single'."
         recommended_fix = {"mode": "single", "batch_size": 1}
@@ -810,7 +925,7 @@ def plan_model_run(
             summary = f"Needs ~{total_ram_est:.1f} GiB RAM (exceeds {ram_total:.1f} GiB system RAM)."
             recommended_fix = {"batch_size": max(1, batch_size // 2)}
         else:
-            summary = f"Estimated {total_vram_est:.1f} GiB VRAM exceeds GPU capacity ({vram_total:.1f} GiB) and will spill over WDDM."
+            summary = f"Estimated {total_vram_est:.1f} GiB VRAM ({total_vram_est - live_other_vram:.1f} GiB model + {live_other_vram:.1f} GiB other GPU apps) exceeds {vram_total:.1f} GiB GPU."
             if mode == "tri" and batch_size > 16:
                 recommended_fix = {"batch_size": 16, "kv_mode": "int4"}
             elif weights in ("native", "nvfp4_bf16", "bf16") and family in ("qwen3", "gemma", "qwen4_moe"):
@@ -830,6 +945,12 @@ def plan_model_run(
         level = "fits"
         summary = f"Fits cleanly: ~{total_vram_est:.1f} GiB VRAM ({vram_headroom:+.1f} GiB vs ceiling) and ~{total_ram_est:.1f} GiB RAM."
 
+    if live_other_vram >= 2.0 and (level != "fits" or vram_headroom < 2.0):
+        avail_for_radan = max(0.0, vram_total - live_other_vram) if vram_total > 0 else 0.0
+        warnings.append(
+            f"External GPU apps/desktop are currently using {live_other_vram:.1f} GiB VRAM (leaving ~{avail_for_radan:.1f} GiB for Radan). Close or unload other GPU apps (e.g. ComfyUI) to reclaim VRAM."
+        )
+
     agg_tps, str_tps, est_note = _estimate_speed(
         family, mode, batch_size, eff_kv, draft, size_gb=size_gb, config=config
     )
@@ -842,7 +963,8 @@ def plan_model_run(
             "weights_vram_gb": round(weights_vram, 2),
             "drafter_vram_gb": round(drafter_vram, 2),
             "kv_vram_gb": round(kv_vram, 2),
-            "overhead_vram_gb": round(overhead_vram + desktop_vram, 2),
+            "overhead_vram_gb": round(overhead_vram, 2),
+            "other_vram_gb": live_other_vram,
             "total_vram_gb": total_vram_est,
             "vram_ceiling_gb": round(vram_ceiling, 2),
             "vram_total_gb": round(vram_total, 2),

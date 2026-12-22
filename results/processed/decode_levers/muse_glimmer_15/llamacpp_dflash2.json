@@ -1,0 +1,29 @@
+{
+  "conv": {
+    "decode_tok_s": 149.06,
+    "prompt_tok_s": 986.63,
+    "n_pred": 256,
+    "draft_n": 1137,
+    "draft_accepted": 177,
+    "accept_pct": 15.57,
+    "wall_s": 1.898
+  },
+  "struct": {
+    "decode_tok_s": 505.35,
+    "prompt_tok_s": 2423.39,
+    "n_pred": 256,
+    "draft_n": 336,
+    "draft_accepted": 232,
+    "accept_pct": 69.05,
+    "wall_s": 0.606
+  },
+  "prose": {
+    "decode_tok_s": 120.61,
+    "prompt_tok_s": 1931.41,
+    "n_pred": 256,
+    "draft_n": 1549,
+    "draft_accepted": 148,
+    "accept_pct": 9.55,
+    "wall_s": 2.201
+  }
+}

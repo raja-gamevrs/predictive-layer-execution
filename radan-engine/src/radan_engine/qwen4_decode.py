@@ -21,6 +21,8 @@ import triton
 import triton.language as tl
 from safetensors import safe_open
 
+from typing import Callable
+
 from radan_engine.decode import SpecPlan
 from radan_engine.gguf_loader import (
     GGML_Q4_K,
@@ -38,7 +40,7 @@ from radan_engine.gguf_loader import (
 from radan_engine.kernels import fp8_row_quantize, w4_nvfp4, w8_fp8, w8_fp8_row, w8a16
 from radan_engine.kv import KVStore, _attn_merge
 from radan_engine.moe import moe_nvfp4_modelopt
-from radan_engine.vram import VRAMGuard, estimate_kv_bytes
+from radan_engine.vram import LoadCancelledError, VRAMGuard, estimate_kv_bytes, release_gpu_objects, vram_stats
 
 LOG2E = 1.4426950408889634
 
@@ -1204,6 +1206,8 @@ class Qwen4MoeDecoder:
         vram_guard: VRAMGuard | None = None,
         load_mtp: bool = True,
         dense_quant: str = "bf16",
+        progress_cb: Callable[[str, int, str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> "Qwen4MoeDecoder":
         """Load RadixArk/Qwen4-35B-A3B-NVFP4 within a <= 30 GiB VRAM budget.
 
@@ -1212,260 +1216,291 @@ class Qwen4MoeDecoder:
         - dense_quant='fp8_row' quantizes dense projections + lm_head to per-row FP8 (~2.6 GiB saved).
         - Built-in MTP 256 BF16 experts are quantized on load to NVFP4 (~0.42 GB vs 1.61 GB).
         """
+        def _chk_cancel():
+            if cancel_check is not None and cancel_check():
+                raise LoadCancelledError("Model load cancelled by user")
+
+        def _emit(stage: str, pct: int, detail: str):
+            if progress_cb is not None:
+                progress_cb(stage, pct, detail)
+
         self = cls.__new__(cls)
-        root = Path(model_dir)
-        raw_cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
-        tc = raw_cfg.get("text_config", raw_cfg)
-        self.cfg = tc
-        self.model_dir = str(root)
-        self.dev = torch.device(device)
-        self.dtype = torch.bfloat16
-        self.max_len = max_len
-        self.kv_mode = kv_mode
-        self.dense_quant = dense_quant
-
-        guard = vram_guard or VRAMGuard(device=self.dev.index or 0)
-        guard.snapshot("qwen4_nvfp4_before")
-
-        # Dimensions from config
-        self.d = int(tc["hidden_size"])
-        self.hc = int(tc.get("hc_count", 4))
-        self.hc_lr = int(tc.get("hc_lowrank", 256))
-        self.hc_dim = self.hc * self.d
-        self.eps = float(tc["rms_norm_eps"])
-        self.nh = int(tc["num_attention_heads"])
-        self.nkv = int(tc["num_key_value_heads"])
-        self.hd = int(tc["head_dim"])
-        self.lk = int(tc["linear_num_key_heads"])
-        self.lv = int(tc["linear_num_value_heads"])
-        self.dk = int(tc["linear_key_head_dim"])
-        self.dv = int(tc["linear_value_head_dim"])
-        self.conv_k = int(tc["linear_conv_kernel_dim"])
-        self.moe_e = int(tc["num_experts"])
-        self.moe_topk = int(tc["num_experts_per_tok"])
-        self.moe_i = int(tc["moe_intermediate_size"])
-        self.norm_topk_prob = bool(tc.get("norm_topk_prob", True))
-
-        self.idx_nh = int(tc["indexer_n_heads"])
-        self.idx_nkv = int(tc["indexer_kv_heads"])
-        self.idx_hd = int(tc["indexer_head_dim"])
-        self.idx_budget = int(tc["indexer_budget"])
-        self.idx_cr = int(tc["indexer_compress_ratio"])
-
-        eos = tc.get("eos_token_id", 248044)
-        self.ple_eos_id = int(eos[0] if isinstance(eos, list) else eos)
-        self.ple_layers = {int(x) - 1 for x in tc.get("ple_layer_ids", [])}
-        self.ngram_size = int(tc.get("ngram_size", 3))
-        self.heads_per_ngram = int(tc.get("heads_per_ngram", 8))
-        self.ple_conv_k = int(tc.get("ple_conv_kernel_size", 4))
-        self.ple_conv_state_len = (self.ple_conv_k - 1) * self.ngram_size
-
-        self.types = ["delta" if t == "linear_attention" else "attn" for t in tc["layer_types"]]
-        n_layers = len(self.types)
-        n_attn = sum(1 for t in self.types if t == "attn")
-        n_delta = n_layers - n_attn
-
-        idx_file = root / "model.safetensors.index.json"
-        wmap = json.loads(idx_file.read_text(encoding="utf-8"))["weight_map"]
-        shard_files = sorted({root / v for v in wmap.values()})
-
-        # Partition keys: CPU (embed + ple + staged raw_cpu) -> GPU packed layer-by-layer (zero OOM spike)
-        ple_prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_"
-        cpu_ple_shards: dict[int, torch.Tensor] = {}
+        self.layers = []
+        self.kv = None
+        self.idx_state = None
+        self._mtp_head = None
+        self.embed_cpu = None
+        self.ple_table_cpu = None
         raw_mtp: dict[str, torch.Tensor] = {}
         raw_cpu: dict[str, torch.Tensor] = {}
+        cpu_ple_shards: dict[int, torch.Tensor] = {}
 
-        # Estimate GPU footprint before allocating KV: ~17.12 GB experts + ~5.8 GB core + ~0.55 GB MTP + KV
-        kv_bytes = estimate_kv_bytes(n_attn + (1 if load_mtp else 0), self.nkv, self.hd, max_len, mode=kv_mode)
-        conv_dim = 2 * self.lk * self.dk + self.lv * self.dv
-        delta_bytes = n_delta * (conv_dim * (self.conv_k - 1) * 2 + self.lv * self.dk * self.dv * 4)
-        base_bytes = int((20.9 if dense_quant == "fp8_row" else 23.5) * 1024**3)
-        guard.check_fit(base_bytes + kv_bytes + delta_bytes, f"Qwen4MoeDecoder(max_len={max_len}, kv={kv_mode}, dense={dense_quant})")
+        try:
+            root = Path(model_dir)
+            raw_cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
+            tc = raw_cfg.get("text_config", raw_cfg)
+            self.cfg = tc
+            self.model_dir = str(root)
+            self.dev = torch.device(device)
+            self.dtype = torch.bfloat16
+            self.max_len = max_len
+            self.kv_mode = kv_mode
+            self.dense_quant = dense_quant
 
-        self.embed_cpu = None
-        for sf_path in shard_files:
-            with safe_open(str(sf_path), framework="pt", device="cpu") as sf:
-                for k in sf.keys():
-                    if k.startswith("model.visual.") or k.endswith(".input_scale"):
-                        continue
-                    if k == "model.language_model.embed_tokens.weight":
-                        t = sf.get_tensor(k).to(self.dtype).contiguous()
-                        try:
-                            t = t.pin_memory()
-                        except Exception:
-                            pass
-                        self.embed_cpu = t
-                        continue
-                    if k.startswith(ple_prefix) and k.endswith(".weight"):
-                        sid = int(k[len(ple_prefix):].split(".")[0])
-                        cpu_ple_shards[sid] = sf.get_tensor(k)
-                        continue
-                    if "ple_embedding.layer_multipliers" in k:
-                        self.ple_layer_multipliers = sf.get_tensor(k).long().cpu()
-                        continue
-                    if "ple_embedding.ngram_heads_vocab_sizes" in k:
-                        self.ple_head_vocab_sizes = sf.get_tensor(k).long().cpu()
-                        continue
-                    if "ple_embedding.ngram_heads_offsets" in k:
-                        self.ple_head_offsets = sf.get_tensor(k).long().cpu()
-                        continue
-                    if "ple_embedding.ngram_embedding.weight_scale" in k:
-                        self.ple_weight_scale = float(sf.get_tensor(k).float().item())
-                        continue
-                    if k.startswith("mtp."):
-                        if load_mtp:
-                            raw_mtp[k[len("mtp."):]] = sf.get_tensor(k)
-                        continue
-                    raw_cpu[k] = sf.get_tensor(k)
+            guard = vram_guard or VRAMGuard(device=self.dev.index or 0)
+            guard.snapshot("qwen4_nvfp4_before")
 
-        # Concatenate 128 PLE shards into single contiguous CPU table (~20.48 GB FP8)
-        if cpu_ple_shards:
-            ordered = [cpu_ple_shards[i] for i in sorted(cpu_ple_shards)]
-            self.ple_table_cpu = torch.cat(ordered, dim=0).contiguous()
-            del ordered, cpu_ple_shards
-        else:
-            self.ple_table_cpu = None
+            # Dimensions from config
+            self.d = int(tc["hidden_size"])
+            self.hc = int(tc.get("hc_count", 4))
+            self.hc_lr = int(tc.get("hc_lowrank", 256))
+            self.hc_dim = self.hc * self.d
+            self.eps = float(tc["rms_norm_eps"])
+            self.nh = int(tc["num_attention_heads"])
+            self.nkv = int(tc["num_key_value_heads"])
+            self.hd = int(tc["head_dim"])
+            self.lk = int(tc["linear_num_key_heads"])
+            self.lv = int(tc["linear_num_value_heads"])
+            self.dk = int(tc["linear_key_head_dim"])
+            self.dv = int(tc["linear_value_head_dim"])
+            self.conv_k = int(tc["linear_conv_kernel_dim"])
+            self.moe_e = int(tc["num_experts"])
+            self.moe_topk = int(tc["num_experts_per_tok"])
+            self.moe_i = int(tc["moe_intermediate_size"])
+            self.norm_topk_prob = bool(tc.get("norm_topk_prob", True))
 
-        def pop_gpu(key: str, dtype=None) -> torch.Tensor:
-            t = raw_cpu.pop(key).to(self.dev)
-            return t.to(dtype) if dtype is not None else t
+            self.idx_nh = int(tc["indexer_n_heads"])
+            self.idx_nkv = int(tc["indexer_kv_heads"])
+            self.idx_hd = int(tc["indexer_head_dim"])
+            self.idx_budget = int(tc["indexer_budget"])
+            self.idx_cr = int(tc["indexer_compress_ratio"])
 
-        lm_p = "model.language_model."
-        self.lm_head = _pack_dense(pop_gpu("lm_head.weight", self.dtype), dense_quant)
-        self.hc_mixer = {
-            "norm": pop_gpu(f"{lm_p}hyper_connection_mixer.hc_norm.weight", self.dtype).contiguous(),
-            "down": _pack_dense(pop_gpu(f"{lm_p}hyper_connection_mixer.input_mix_weight_down.weight", self.dtype), dense_quant),
-            "up": _pack_dense(pop_gpu(f"{lm_p}hyper_connection_mixer.input_mix_weight_up.weight", self.dtype), dense_quant),
-        }
+            eos = tc.get("eos_token_id", 248044)
+            self.ple_eos_id = int(eos[0] if isinstance(eos, list) else eos)
+            self.ple_layers = {int(x) - 1 for x in tc.get("ple_layer_ids", [])}
+            self.ngram_size = int(tc.get("ngram_size", 3))
+            self.heads_per_ngram = int(tc.get("heads_per_ngram", 8))
+            self.ple_conv_k = int(tc.get("ple_conv_kernel_size", 4))
+            self.ple_conv_state_len = (self.ple_conv_k - 1) * self.ngram_size
 
-        def take_hc(prefix: str) -> dict:
-            norm = pop_gpu(f"{prefix}.hc_norm.weight", self.dtype).contiguous()
-            down = pop_gpu(f"{prefix}.input_mix_weight_down.weight", self.dtype)
-            inj = pop_gpu(f"{prefix}.block_inject_weight.weight", self.dtype)
-            up = pop_gpu(f"{prefix}.input_mix_weight_up.weight", self.dtype).contiguous()
-            return {"norm": norm, "down_inj": _pack_dense(torch.cat([down, inj], dim=0), dense_quant), "up": _pack_dense(up, dense_quant)}
+            self.types = ["delta" if t == "linear_attention" else "attn" for t in tc["layer_types"]]
+            n_layers = len(self.types)
+            n_attn = sum(1 for t in self.types if t == "attn")
+            n_delta = n_layers - n_attn
 
-        def pack_nvfp4_experts(prefix: str):
-            E, I, K = self.moe_e, self.moe_i, self.d
-            # Pack per layer on CPU then DMA once per buffer (avoids 92k small H2D copies and GPU double-buffering)
-            w13_w = torch.empty((E, 2 * I, K // 2), dtype=torch.uint8)
-            w13_s = torch.empty((E, 2 * I, K // 16), dtype=torch.float8_e4m3fn)
-            w13_s2 = torch.empty((E, 2), dtype=torch.float32)
-            w2_w = torch.empty((E, K, I // 2), dtype=torch.uint8)
-            w2_s = torch.empty((E, K, I // 16), dtype=torch.float8_e4m3fn)
-            w2_s2 = torch.empty((E,), dtype=torch.float32)
-            for e in range(E):
-                ep = f"{prefix}.{e}"
-                w13_w[e, 0::2, :] = raw_cpu.pop(f"{ep}.gate_proj.weight")
-                w13_w[e, 1::2, :] = raw_cpu.pop(f"{ep}.up_proj.weight")
-                w13_s[e, 0::2, :] = raw_cpu.pop(f"{ep}.gate_proj.weight_scale")
-                w13_s[e, 1::2, :] = raw_cpu.pop(f"{ep}.up_proj.weight_scale")
-                w13_s2[e, 0] = raw_cpu.pop(f"{ep}.gate_proj.weight_scale_2").float()
-                w13_s2[e, 1] = raw_cpu.pop(f"{ep}.up_proj.weight_scale_2").float()
-                w2_w[e] = raw_cpu.pop(f"{ep}.down_proj.weight")
-                w2_s[e] = raw_cpu.pop(f"{ep}.down_proj.weight_scale")
-                w2_s2[e] = raw_cpu.pop(f"{ep}.down_proj.weight_scale_2").float()
-            return (
-                w13_w.to(self.dev), w13_s.to(self.dev), w13_s2.to(self.dev),
-                w2_w.to(self.dev), w2_s.to(self.dev), w2_s2.to(self.dev),
-            )
+            idx_file = root / "model.safetensors.index.json"
+            wmap = json.loads(idx_file.read_text(encoding="utf-8"))["weight_map"]
+            shard_files = sorted({root / v for v in wmap.values()})
 
-        self.layers, self.slot = [], []
-        count = {"delta": 0, "attn": 0}
-        with torch.no_grad():
-            for i in range(n_layers):
-                t = self.types[i]
-                p = f"{lm_p}layers.{i}"
-                L = {
-                    "type": t,
-                    "attn_hc": take_hc(f"{p}.attn_hyper_connection"),
-                    "mlp_hc": take_hc(f"{p}.mlp_hyper_connection"),
-                    "router": pop_gpu(f"{p}.mlp.gate.weight", self.dtype).contiguous(),
-                    "sh_gu_g": _pack_dense(torch.cat([
-                        pop_gpu(f"{p}.mlp.shared_expert.gate_proj.weight", self.dtype),
-                        pop_gpu(f"{p}.mlp.shared_expert.up_proj.weight", self.dtype),
-                        pop_gpu(f"{p}.mlp.shared_expert_gate.weight", self.dtype),
-                    ], dim=0), dense_quant),
-                    "sh_down": _pack_dense(pop_gpu(f"{p}.mlp.shared_expert.down_proj.weight", self.dtype), dense_quant),
-                    "experts": pack_nvfp4_experts(f"{p}.mlp.experts"),
-                }
-                if i in self.ple_layers:
-                    pp = f"{p}.ple"
-                    L["ple"] = {
-                        "key_proj": _pack_dense(pop_gpu(f"{pp}.key_proj.weight", self.dtype), dense_quant),
-                        "value_proj": _pack_dense(pop_gpu(f"{pp}.value_proj.weight", self.dtype), dense_quant),
-                        "norm_key": pop_gpu(f"{pp}.norm_key.weight", self.dtype).contiguous(),
-                        "norm_query": pop_gpu(f"{pp}.norm_query.weight", self.dtype).contiguous(),
-                        "norm_conv": pop_gpu(f"{pp}.norm_conv.weight", self.dtype).contiguous(),
-                        "conv1d": pop_gpu(f"{pp}.conv1d.weight", self.dtype).squeeze(1).contiguous(),
+            # Partition keys: CPU (embed + ple + staged raw_cpu) -> GPU packed layer-by-layer (zero OOM spike)
+            ple_prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_"
+
+            # Estimate GPU footprint before allocating KV: ~17.12 GB experts + ~5.8 GB core + ~0.55 GB MTP + KV
+            kv_bytes = estimate_kv_bytes(n_attn + (1 if load_mtp else 0), self.nkv, self.hd, max_len, mode=kv_mode)
+            conv_dim = 2 * self.lk * self.dk + self.lv * self.dv
+            delta_bytes = n_delta * (conv_dim * (self.conv_k - 1) * 2 + self.lv * self.dk * self.dv * 4)
+            base_bytes = int((20.9 if dense_quant == "fp8_row" else 23.5) * 1024**3)
+            guard.check_fit(base_bytes + kv_bytes + delta_bytes, f"Qwen4MoeDecoder(max_len={max_len}, kv={kv_mode}, dense={dense_quant})")
+
+            n_shards = max(1, len(shard_files))
+            for si, sf_path in enumerate(shard_files):
+                _chk_cancel()
+                _emit("weights", 15 + int(15 * (si + 1) / n_shards), f"Reading checkpoint shard {si + 1}/{n_shards} ({sf_path.name})...")
+                with safe_open(str(sf_path), framework="pt", device="cpu") as sf:
+                    for k in sf.keys():
+                        if k.startswith("model.visual.") or k.endswith(".input_scale"):
+                            continue
+                        if k == "model.language_model.embed_tokens.weight":
+                            t = sf.get_tensor(k).to(self.dtype).contiguous()
+                            try:
+                                t = t.pin_memory()
+                            except Exception:
+                                pass
+                            self.embed_cpu = t
+                            continue
+                        if k.startswith(ple_prefix) and k.endswith(".weight"):
+                            sid = int(k[len(ple_prefix):].split(".")[0])
+                            cpu_ple_shards[sid] = sf.get_tensor(k)
+                            continue
+                        if "ple_embedding.layer_multipliers" in k:
+                            self.ple_layer_multipliers = sf.get_tensor(k).long().cpu()
+                            continue
+                        if "ple_embedding.ngram_heads_vocab_sizes" in k:
+                            self.ple_head_vocab_sizes = sf.get_tensor(k).long().cpu()
+                            continue
+                        if "ple_embedding.ngram_heads_offsets" in k:
+                            self.ple_head_offsets = sf.get_tensor(k).long().cpu()
+                            continue
+                        if "ple_embedding.ngram_embedding.weight_scale" in k:
+                            self.ple_weight_scale = float(sf.get_tensor(k).float().item())
+                            continue
+                        if k.startswith("mtp."):
+                            if load_mtp:
+                                raw_mtp[k[len("mtp."):]] = sf.get_tensor(k)
+                            continue
+                        raw_cpu[k] = sf.get_tensor(k)
+
+            _chk_cancel()
+            # Concatenate 128 PLE shards into single contiguous CPU table (~20.48 GB FP8)
+            if cpu_ple_shards:
+                ordered = [cpu_ple_shards[i] for i in sorted(cpu_ple_shards)]
+                self.ple_table_cpu = torch.cat(ordered, dim=0).contiguous()
+                del ordered
+            cpu_ple_shards.clear()
+
+            def pop_gpu(key: str, dtype=None) -> torch.Tensor:
+                t = raw_cpu.pop(key).to(self.dev)
+                return t.to(dtype) if dtype is not None else t
+
+            lm_p = "model.language_model."
+            self.lm_head = _pack_dense(pop_gpu("lm_head.weight", self.dtype), dense_quant)
+            self.hc_mixer = {
+                "norm": pop_gpu(f"{lm_p}hyper_connection_mixer.hc_norm.weight", self.dtype).contiguous(),
+                "down": _pack_dense(pop_gpu(f"{lm_p}hyper_connection_mixer.input_mix_weight_down.weight", self.dtype), dense_quant),
+                "up": _pack_dense(pop_gpu(f"{lm_p}hyper_connection_mixer.input_mix_weight_up.weight", self.dtype), dense_quant),
+            }
+
+            def take_hc(prefix: str) -> dict:
+                norm = pop_gpu(f"{prefix}.hc_norm.weight", self.dtype).contiguous()
+                down = pop_gpu(f"{prefix}.input_mix_weight_down.weight", self.dtype)
+                inj = pop_gpu(f"{prefix}.block_inject_weight.weight", self.dtype)
+                up = pop_gpu(f"{prefix}.input_mix_weight_up.weight", self.dtype).contiguous()
+                return {"norm": norm, "down_inj": _pack_dense(torch.cat([down, inj], dim=0), dense_quant), "up": _pack_dense(up, dense_quant)}
+
+            def pack_nvfp4_experts(prefix: str):
+                E, I, K = self.moe_e, self.moe_i, self.d
+                # Pack per layer on CPU then DMA once per buffer (avoids 92k small H2D copies and GPU double-buffering)
+                w13_w = torch.empty((E, 2 * I, K // 2), dtype=torch.uint8)
+                w13_s = torch.empty((E, 2 * I, K // 16), dtype=torch.float8_e4m3fn)
+                w13_s2 = torch.empty((E, 2), dtype=torch.float32)
+                w2_w = torch.empty((E, K, I // 2), dtype=torch.uint8)
+                w2_s = torch.empty((E, K, I // 16), dtype=torch.float8_e4m3fn)
+                w2_s2 = torch.empty((E,), dtype=torch.float32)
+                for e in range(E):
+                    ep = f"{prefix}.{e}"
+                    w13_w[e, 0::2, :] = raw_cpu.pop(f"{ep}.gate_proj.weight")
+                    w13_w[e, 1::2, :] = raw_cpu.pop(f"{ep}.up_proj.weight")
+                    w13_s[e, 0::2, :] = raw_cpu.pop(f"{ep}.gate_proj.weight_scale")
+                    w13_s[e, 1::2, :] = raw_cpu.pop(f"{ep}.up_proj.weight_scale")
+                    w13_s2[e, 0] = raw_cpu.pop(f"{ep}.gate_proj.weight_scale_2").float()
+                    w13_s2[e, 1] = raw_cpu.pop(f"{ep}.up_proj.weight_scale_2").float()
+                    w2_w[e] = raw_cpu.pop(f"{ep}.down_proj.weight")
+                    w2_s[e] = raw_cpu.pop(f"{ep}.down_proj.weight_scale")
+                    w2_s2[e] = raw_cpu.pop(f"{ep}.down_proj.weight_scale_2").float()
+                return (
+                    w13_w.to(self.dev), w13_s.to(self.dev), w13_s2.to(self.dev),
+                    w2_w.to(self.dev), w2_s.to(self.dev), w2_s2.to(self.dev),
+                )
+
+            self.layers, self.slot = [], []
+            count = {"delta": 0, "attn": 0}
+            with torch.no_grad():
+                for i in range(n_layers):
+                    _chk_cancel()
+                    pct = 30 + int(35 * (i + 1) / max(1, n_layers))
+                    _emit("weights", pct, f"Loading layer {i + 1}/{n_layers} ({dense_quant})...")
+                    t = self.types[i]
+                    p = f"{lm_p}layers.{i}"
+                    L = {
+                        "type": t,
+                        "attn_hc": take_hc(f"{p}.attn_hyper_connection"),
+                        "mlp_hc": take_hc(f"{p}.mlp_hyper_connection"),
+                        "router": pop_gpu(f"{p}.mlp.gate.weight", self.dtype).contiguous(),
+                        "sh_gu_g": _pack_dense(torch.cat([
+                            pop_gpu(f"{p}.mlp.shared_expert.gate_proj.weight", self.dtype),
+                            pop_gpu(f"{p}.mlp.shared_expert.up_proj.weight", self.dtype),
+                            pop_gpu(f"{p}.mlp.shared_expert_gate.weight", self.dtype),
+                        ], dim=0), dense_quant),
+                        "sh_down": _pack_dense(pop_gpu(f"{p}.mlp.shared_expert.down_proj.weight", self.dtype), dense_quant),
+                        "experts": pack_nvfp4_experts(f"{p}.mlp.experts"),
                     }
-                if t == "delta":
-                    la = f"{p}.linear_attn"
-                    L.update({
-                        "qkvzb_a": _pack_dense(torch.cat([
-                            pop_gpu(f"{la}.in_proj_qkv.weight", self.dtype),
-                            pop_gpu(f"{la}.in_proj_z.weight", self.dtype),
-                            pop_gpu(f"{la}.in_proj_b.weight", self.dtype),
-                            pop_gpu(f"{la}.in_proj_a.weight", self.dtype),
-                        ], dim=0), dense_quant),
-                        "out": _pack_dense(pop_gpu(f"{la}.out_proj.weight", self.dtype), dense_quant),
-                        "conv": pop_gpu(f"{la}.conv1d.weight", self.dtype).squeeze(1).contiguous(),
-                        "A_log": pop_gpu(f"{la}.A_log").contiguous(),
-                        "dt_bias": pop_gpu(f"{la}.dt_bias").contiguous(),
-                        "norm": pop_gpu(f"{la}.norm.weight", self.dtype).contiguous(),
-                    })
-                else:
-                    sa = f"{p}.self_attn"
-                    L.update({
-                        "qkvi": _pack_dense(torch.cat([
-                            pop_gpu(f"{sa}.q_proj.weight", self.dtype),
-                            pop_gpu(f"{sa}.k_proj.weight", self.dtype),
-                            pop_gpu(f"{sa}.v_proj.weight", self.dtype),
-                            pop_gpu(f"{sa}.indexer.index_qk_proj.weight", self.dtype),
-                        ], dim=0), dense_quant),
-                        "o": _pack_dense(pop_gpu(f"{sa}.o_proj.weight", self.dtype), dense_quant),
-                        "qn": pop_gpu(f"{sa}.q_norm.weight", self.dtype).contiguous(),
-                        "kn": pop_gpu(f"{sa}.k_norm.weight", self.dtype).contiguous(),
-                        "idx_qn": pop_gpu(f"{sa}.indexer.q_layernorm.weight", self.dtype).contiguous(),
-                        "idx_kn": pop_gpu(f"{sa}.indexer.k_layernorm.weight", self.dtype).contiguous(),
-                    })
-                self.layers.append(L)
-                self.slot.append(count[t])
-                count[t] += 1
+                    if i in self.ple_layers:
+                        pp = f"{p}.ple"
+                        L["ple"] = {
+                            "key_proj": _pack_dense(pop_gpu(f"{pp}.key_proj.weight", self.dtype), dense_quant),
+                            "value_proj": _pack_dense(pop_gpu(f"{pp}.value_proj.weight", self.dtype), dense_quant),
+                            "norm_key": pop_gpu(f"{pp}.norm_key.weight", self.dtype).contiguous(),
+                            "norm_query": pop_gpu(f"{pp}.norm_query.weight", self.dtype).contiguous(),
+                            "norm_conv": pop_gpu(f"{pp}.norm_conv.weight", self.dtype).contiguous(),
+                            "conv1d": pop_gpu(f"{pp}.conv1d.weight", self.dtype).squeeze(1).contiguous(),
+                        }
+                    if t == "delta":
+                        la = f"{p}.linear_attn"
+                        L.update({
+                            "qkvzb_a": _pack_dense(torch.cat([
+                                pop_gpu(f"{la}.in_proj_qkv.weight", self.dtype),
+                                pop_gpu(f"{la}.in_proj_z.weight", self.dtype),
+                                pop_gpu(f"{la}.in_proj_b.weight", self.dtype),
+                                pop_gpu(f"{la}.in_proj_a.weight", self.dtype),
+                            ], dim=0), dense_quant),
+                            "out": _pack_dense(pop_gpu(f"{la}.out_proj.weight", self.dtype), dense_quant),
+                            "conv": pop_gpu(f"{la}.conv1d.weight", self.dtype).squeeze(1).contiguous(),
+                            "A_log": pop_gpu(f"{la}.A_log").contiguous(),
+                            "dt_bias": pop_gpu(f"{la}.dt_bias").contiguous(),
+                            "norm": pop_gpu(f"{la}.norm.weight", self.dtype).contiguous(),
+                        })
+                    else:
+                        sa = f"{p}.self_attn"
+                        L.update({
+                            "qkvi": _pack_dense(torch.cat([
+                                pop_gpu(f"{sa}.q_proj.weight", self.dtype),
+                                pop_gpu(f"{sa}.k_proj.weight", self.dtype),
+                                pop_gpu(f"{sa}.v_proj.weight", self.dtype),
+                                pop_gpu(f"{sa}.indexer.index_qk_proj.weight", self.dtype),
+                            ], dim=0), dense_quant),
+                            "o": _pack_dense(pop_gpu(f"{sa}.o_proj.weight", self.dtype), dense_quant),
+                            "qn": pop_gpu(f"{sa}.q_norm.weight", self.dtype).contiguous(),
+                            "kn": pop_gpu(f"{sa}.k_norm.weight", self.dtype).contiguous(),
+                            "idx_qn": pop_gpu(f"{sa}.indexer.q_layernorm.weight", self.dtype).contiguous(),
+                            "idx_kn": pop_gpu(f"{sa}.indexer.k_layernorm.weight", self.dtype).contiguous(),
+                        })
+                    self.layers.append(L)
+                    self.slot.append(count[t])
+                    count[t] += 1
+                torch.cuda.empty_cache()
+
+            raw_cpu.clear()
+            rp = tc.get("rope_parameters") or {}
+            self.rot = int(self.hd * float(rp.get("partial_rotary_factor", tc.get("partial_rotary_factor", 0.25))))
+            self.theta = float(rp.get("rope_theta", tc.get("rope_theta", 10_000_000.0)))
+            self.n_attn = count["attn"]
+            self.n_delta = count["delta"]
+
+            _chk_cancel()
+            _emit("kv_cache", 70, f"Allocating {kv_mode.upper()} KV cache ({max_len:,} tokens) & DeltaNet state...")
+            # Runtime caches & recurrent/PLE/indexer states
+            self.set_max_len(max_len)
+            self.conv_state = torch.zeros(self.n_delta, 1, conv_dim, self.conv_k - 1, device=self.dev, dtype=self.dtype)
+            self.rec_state = torch.zeros(self.n_delta, 1, self.lv, self.dk, self.dv, device=self.dev, dtype=torch.float32)
+            self._delta_s_conv = torch.empty((1, conv_dim), device=self.dev, dtype=self.dtype)
+            self._delta_s_obuf = torch.empty((1, self.lv, self.dv), device=self.dev, dtype=self.dtype)
+            self._delta_s_on = torch.empty((1, self.lv * self.dv), device=self.dev, dtype=self.dtype)
+            self.ple_conv_state = torch.zeros(1, self.hc_dim, self.ple_conv_state_len, device=self.dev, dtype=self.dtype)
+            self.ple_token_hist = torch.full((self.ngram_size - 1,), self.ple_eos_id, dtype=torch.long)
+
+            self.verify_rows = 0
+            self.extending = False
+            self.fuse = False
+            self.last_hc_hidden = None
+            self.eos_ids: tuple[int, ...] = ()
+            self._eos_idx: torch.Tensor | None = None
+            self.plan = SpecPlan()
+
+            self._mtp_head = None
+            if load_mtp and raw_mtp:
+                _chk_cancel()
+                _emit("drafter", 78, "Loading built-in MTP speculative head...")
+                self._mtp_head = Qwen4MTPHead(self, raw_mtp, dense_quant=dense_quant)
+            raw_mtp.clear()
             torch.cuda.empty_cache()
-
-        raw_cpu.clear()
-        rp = tc.get("rope_parameters") or {}
-        self.rot = int(self.hd * float(rp.get("partial_rotary_factor", tc.get("partial_rotary_factor", 0.25))))
-        self.theta = float(rp.get("rope_theta", tc.get("rope_theta", 10_000_000.0)))
-        self.n_attn = count["attn"]
-        self.n_delta = count["delta"]
-
-        # Runtime caches & recurrent/PLE/indexer states
-        self.set_max_len(max_len)
-        self.conv_state = torch.zeros(self.n_delta, 1, conv_dim, self.conv_k - 1, device=self.dev, dtype=self.dtype)
-        self.rec_state = torch.zeros(self.n_delta, 1, self.lv, self.dk, self.dv, device=self.dev, dtype=torch.float32)
-        self._delta_s_conv = torch.empty((1, conv_dim), device=self.dev, dtype=self.dtype)
-        self._delta_s_obuf = torch.empty((1, self.lv, self.dv), device=self.dev, dtype=self.dtype)
-        self._delta_s_on = torch.empty((1, self.lv * self.dv), device=self.dev, dtype=self.dtype)
-        self.ple_conv_state = torch.zeros(1, self.hc_dim, self.ple_conv_state_len, device=self.dev, dtype=self.dtype)
-        self.ple_token_hist = torch.full((self.ngram_size - 1,), self.ple_eos_id, dtype=torch.long)
-
-        self.verify_rows = 0
-        self.extending = False
-        self.fuse = False
-        self.last_hc_hidden = None
-        self.eos_ids: tuple[int, ...] = ()
-        self._eos_idx: torch.Tensor | None = None
-        self.plan = SpecPlan()
-
-        self._mtp_head = None
-        if load_mtp and raw_mtp:
-            self._mtp_head = Qwen4MTPHead(self, raw_mtp, dense_quant=dense_quant)
-        raw_mtp.clear()
-        torch.cuda.empty_cache()
-        guard.assert_no_spill("qwen4_nvfp4_load")
-        return self
+            guard.assert_no_spill("qwen4_nvfp4_load")
+            return self
+        except BaseException:
+            raw_cpu.clear()
+            raw_mtp.clear()
+            cpu_ple_shards.clear()
+            release_gpu_objects(self)
+            raise
 
     @classmethod
     def from_gguf(
@@ -1477,253 +1512,290 @@ class Qwen4MoeDecoder:
         vram_guard: VRAMGuard | None = None,
         load_mtp: bool = True,
         dense_quant: str = "fp8_row",
+        progress_cb: Callable[[str, int, str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> "Qwen4MoeDecoder":
         """Load Unsloth/llama.cpp qwen4exp GGUF (with companion shard-2 PLE) within <= 30 GiB VRAM."""
+        def _chk_cancel():
+            if cancel_check is not None and cancel_check():
+                raise LoadCancelledError("Model load cancelled by user")
+
+        def _emit(stage: str, pct: int, detail: str):
+            if progress_cb is not None:
+                progress_cb(stage, pct, detail)
+
         self = cls.__new__(cls)
-        p1 = Path(gguf_path)
-        gf = GGUFFile(p1)
-        m = gf.meta
-        arch = str(m.get("general.architecture", "")).lower()
-        assert arch.startswith("qwen4"), f"Expected qwen4* GGUF architecture, got {arch!r}"
+        self.layers = []
+        self.kv = None
+        self.idx_state = None
+        self._mtp_head = None
+        self.embed_cpu = None
+        self.ple_table_cpu = None
+        self._gguf_handles = []
+        try:
+            _chk_cancel()
+            p1 = Path(gguf_path)
+            gf = GGUFFile(p1)
+            m = gf.meta
+            arch = str(m.get("general.architecture", "")).lower()
+            assert arch.startswith("qwen4"), f"Expected qwen4* GGUF architecture, got {arch!r}"
 
-        # Locate optional shard-2 carrying per_layer_token_embd.weight
-        ple_gf = gf if "per_layer_token_embd.weight" in gf else None
-        if ple_gf is None:
-            cand = p1.parent / p1.name.replace("-00001-of-00002", "-00002-of-00002")
-            if cand != p1 and cand.exists():
-                g2 = GGUFFile(cand)
-                if "per_layer_token_embd.weight" in g2:
-                    ple_gf = g2
+            # Locate optional shard-2 carrying per_layer_token_embd.weight
+            ple_gf = gf if "per_layer_token_embd.weight" in gf else None
             if ple_gf is None:
-                for sib in sorted(p1.parent.glob("*.gguf")):
-                    if sib != p1:
-                        g2 = GGUFFile(sib)
-                        if "per_layer_token_embd.weight" in g2:
-                            ple_gf = g2
-                            break
+                cand = p1.parent / p1.name.replace("-00001-of-00002", "-00002-of-00002")
+                if cand != p1 and cand.exists():
+                    g2 = GGUFFile(cand)
+                    if "per_layer_token_embd.weight" in g2:
+                        ple_gf = g2
+                    else:
                         g2.close()
-        self._gguf_handles = [gf] + ([ple_gf] if (ple_gf is not None and ple_gf is not gf) else [])
+                if ple_gf is None:
+                    for sib in sorted(p1.parent.glob("*.gguf")):
+                        if sib != p1:
+                            g2 = GGUFFile(sib)
+                            if "per_layer_token_embd.weight" in g2:
+                                ple_gf = g2
+                                break
+                            g2.close()
+            self._gguf_handles = [gf] + ([ple_gf] if (ple_gf is not None and ple_gf is not gf) else [])
 
-        self.cfg = m
-        self.model_dir = str(p1)
-        self.dev = torch.device(device)
-        self.dtype = torch.bfloat16
-        self.max_len = max_len
-        self.kv_mode = kv_mode
-        self.dense_quant = dense_quant
+            self.cfg = m
+            self.model_dir = str(p1)
+            self.dev = torch.device(device)
+            self.dtype = torch.bfloat16
+            self.max_len = max_len
+            self.kv_mode = kv_mode
+            self.dense_quant = dense_quant
 
-        guard = vram_guard or VRAMGuard(device=self.dev.index or 0)
-        guard.snapshot("qwen4_gguf_before")
+            guard = vram_guard or VRAMGuard(device=self.dev.index or 0)
+            guard.snapshot("qwen4_gguf_before")
 
-        self.d = int(m[f"{arch}.embedding_length"])
-        self.hc = int(m.get(f"{arch}.hyper_connection.count", 4))
-        self.hc_lr = int(m.get(f"{arch}.hyper_connection.low_rank", 256))
-        self.hc_dim = self.hc * self.d
-        self.eps = float(m[f"{arch}.attention.layer_norm_rms_epsilon"])
-        self.nh = int(m[f"{arch}.attention.head_count"])
-        self.nkv = int(m[f"{arch}.attention.head_count_kv"])
-        self.hd = int(m[f"{arch}.attention.key_length"])
-        self.lk = int(m[f"{arch}.ssm.group_count"])
-        self.lv = int(m[f"{arch}.ssm.time_step_rank"])
-        self.dk = int(m[f"{arch}.ssm.state_size"])
-        self.dv = int(m[f"{arch}.ssm.inner_size"]) // self.lv
-        self.conv_k = int(m.get(f"{arch}.ssm.conv_kernel", 4))
-        self.moe_e = int(m[f"{arch}.expert_count"])
-        self.moe_topk = int(m[f"{arch}.expert_used_count"])
-        self.moe_i = int(m[f"{arch}.expert_feed_forward_length"])
-        self.norm_topk_prob = True
+            self.d = int(m[f"{arch}.embedding_length"])
+            self.hc = int(m.get(f"{arch}.hyper_connection.count", 4))
+            self.hc_lr = int(m.get(f"{arch}.hyper_connection.low_rank", 256))
+            self.hc_dim = self.hc * self.d
+            self.eps = float(m[f"{arch}.attention.layer_norm_rms_epsilon"])
+            self.nh = int(m[f"{arch}.attention.head_count"])
+            self.nkv = int(m[f"{arch}.attention.head_count_kv"])
+            self.hd = int(m[f"{arch}.attention.key_length"])
+            self.lk = int(m[f"{arch}.ssm.group_count"])
+            self.lv = int(m[f"{arch}.ssm.time_step_rank"])
+            self.dk = int(m[f"{arch}.ssm.state_size"])
+            self.dv = int(m[f"{arch}.ssm.inner_size"]) // self.lv
+            self.conv_k = int(m.get(f"{arch}.ssm.conv_kernel", 4))
+            self.moe_e = int(m[f"{arch}.expert_count"])
+            self.moe_topk = int(m[f"{arch}.expert_used_count"])
+            self.moe_i = int(m[f"{arch}.expert_feed_forward_length"])
+            self.norm_topk_prob = True
 
-        self.idx_nh = int(m[f"{arch}.attention.indexer.head_count"])
-        self.idx_hd = int(m[f"{arch}.attention.indexer.key_length"])
-        self.idx_budget = int(m[f"{arch}.attention.indexer.top_k"])
-        comp_ratios = [int(x) for x in m.get(f"{arch}.attention.compress_ratios", [4])]
-        self.idx_cr = max([x for x in comp_ratios if x > 0], default=4)
+            self.idx_nh = int(m[f"{arch}.attention.indexer.head_count"])
+            self.idx_hd = int(m[f"{arch}.attention.indexer.key_length"])
+            self.idx_budget = int(m[f"{arch}.attention.indexer.top_k"])
+            comp_ratios = [int(x) for x in m.get(f"{arch}.attention.compress_ratios", [4])]
+            self.idx_cr = max([x for x in comp_ratios if x > 0], default=4)
 
-        self.ple_eos_id = int(m.get(f"{arch}.ple.eos_token_id", 248044))
-        self.ple_layers = {int(x) for x in m.get(f"{arch}.ple.layers", [])}
-        self.ngram_size = int(m.get(f"{arch}.ple.ngram_size", 3))
-        self.heads_per_ngram = int(m.get(f"{arch}.ple.heads_per_ngram", 8))
-        self.ple_conv_k = int(m.get(f"{arch}.ple.conv_kernel", 4))
-        self.ple_conv_state_len = (self.ple_conv_k - 1) * self.ngram_size
+            self.ple_eos_id = int(m.get(f"{arch}.ple.eos_token_id", 248044))
+            self.ple_layers = {int(x) for x in m.get(f"{arch}.ple.layers", [])}
+            self.ngram_size = int(m.get(f"{arch}.ple.ngram_size", 3))
+            self.heads_per_ngram = int(m.get(f"{arch}.ple.heads_per_ngram", 8))
+            self.ple_conv_k = int(m.get(f"{arch}.ple.conv_kernel", 4))
+            self.ple_conv_state_len = (self.ple_conv_k - 1) * self.ngram_size
 
-        n_nextn = int(m.get(f"{arch}.nextn_predict_layers", 0))
-        total_blocks = int(m[f"{arch}.block_count"])
-        n_layers = total_blocks - n_nextn
-        rec_flags = list(m[f"{arch}.attention.recurrent_layers"])[:n_layers]
-        self.types = ["delta" if bool(f) else "attn" for f in rec_flags]
-        n_attn = sum(1 for t in self.types if t == "attn")
-        n_delta = n_layers - n_attn
+            n_nextn = int(m.get(f"{arch}.nextn_predict_layers", 0))
+            total_blocks = int(m[f"{arch}.block_count"])
+            n_layers = total_blocks - n_nextn
+            rec_flags = list(m[f"{arch}.attention.recurrent_layers"])[:n_layers]
+            self.types = ["delta" if bool(f) else "attn" for f in rec_flags]
+            n_attn = sum(1 for t in self.types if t == "attn")
+            n_delta = n_layers - n_attn
 
-        first_attn = next(i for i, t in enumerate(self.types) if t == "attn")
-        self.idx_nkv = gf.tensors[f"blk.{first_attn}.indexer.k_proj.weight"].shape[0] // self.idx_hd
+            first_attn = next(i for i, t in enumerate(self.types) if t == "attn")
+            self.idx_nkv = gf.tensors[f"blk.{first_attn}.indexer.k_proj.weight"].shape[0] // self.idx_hd
 
-        kv_bytes = estimate_kv_bytes(n_attn + (1 if (load_mtp and n_nextn > 0) else 0), self.nkv, self.hd, max_len, mode=kv_mode)
-        conv_dim = 2 * self.lk * self.dk + self.lv * self.dv
-        delta_bytes = n_delta * (conv_dim * (self.conv_k - 1) * 2 + self.lv * self.dk * self.dv * 4)
-        base_bytes = int((20.9 if dense_quant == "fp8_row" else 23.5) * 1024**3)
-        guard.check_fit(base_bytes + kv_bytes + delta_bytes, f"Qwen4MoeDecoder.from_gguf(max_len={max_len}, kv={kv_mode}, dense={dense_quant})")
+            kv_bytes = estimate_kv_bytes(n_attn + (1 if (load_mtp and n_nextn > 0) else 0), self.nkv, self.hd, max_len, mode=kv_mode)
+            conv_dim = 2 * self.lk * self.dk + self.lv * self.dv
+            delta_bytes = n_delta * (conv_dim * (self.conv_k - 1) * 2 + self.lv * self.dk * self.dv * 4)
+            base_bytes = int((20.9 if dense_quant == "fp8_row" else 23.5) * 1024**3)
+            guard.check_fit(base_bytes + kv_bytes + delta_bytes, f"Qwen4MoeDecoder.from_gguf(max_len={max_len}, kv={kv_mode}, dense={dense_quant})")
 
-        # CPU mmap row tables (zero multi-GB RAM copy)
-        te_type = gf.tensors["token_embd.weight"].ggml_type
-        if te_type == GGML_Q5_K:
-            self.embed_cpu = _GGUFRowTable(gf, "token_embd.weight", dequant_q5_k_rows, self.dtype)
-        elif te_type == GGML_Q4_K:
-            self.embed_cpu = _GGUFRowTable(gf, "token_embd.weight", dequant_q4_k_rows, self.dtype)
-        elif te_type == GGML_Q6_K:
-            self.embed_cpu = _GGUFRowTable(gf, "token_embd.weight", dequant_q6_k_rows, self.dtype)
-        else:
-            self.embed_cpu = gf.read_tensor("token_embd.weight", device="cpu", dtype=self.dtype)
-
-        if self.ple_layers and ple_gf is not None:
-            self.ple_layer_multipliers = torch.tensor(m[f"{arch}.ple.layer_multipliers"], dtype=torch.long)
-            self.ple_head_vocab_sizes = torch.tensor(m[f"{arch}.ple.head_vocab_sizes"], dtype=torch.long)
-            self.ple_head_offsets = torch.tensor(m[f"{arch}.ple.head_offsets"], dtype=torch.long)
-            self.ple_weight_scale = 1.0  # GGUF PLE table is already pre-scaled
-            pt_type = ple_gf.tensors["per_layer_token_embd.weight"].ggml_type
-            if pt_type == GGML_IQ4_NL:
-                self.ple_table_cpu = _GGUFRowTable(ple_gf, "per_layer_token_embd.weight", dequant_iq4_nl_rows, self.dtype)
-            elif pt_type == GGML_Q5_K:
-                self.ple_table_cpu = _GGUFRowTable(ple_gf, "per_layer_token_embd.weight", dequant_q5_k_rows, self.dtype)
-            elif pt_type == GGML_Q4_K:
-                self.ple_table_cpu = _GGUFRowTable(ple_gf, "per_layer_token_embd.weight", dequant_q4_k_rows, self.dtype)
+            _emit("weights", 15, f"Mapping GGUF CPU tables ({p1.name})...")
+            # CPU mmap row tables (zero multi-GB RAM copy)
+            te_type = gf.tensors["token_embd.weight"].ggml_type
+            if te_type == GGML_Q5_K:
+                self.embed_cpu = _GGUFRowTable(gf, "token_embd.weight", dequant_q5_k_rows, self.dtype)
+            elif te_type == GGML_Q4_K:
+                self.embed_cpu = _GGUFRowTable(gf, "token_embd.weight", dequant_q4_k_rows, self.dtype)
+            elif te_type == GGML_Q6_K:
+                self.embed_cpu = _GGUFRowTable(gf, "token_embd.weight", dequant_q6_k_rows, self.dtype)
             else:
-                self.ple_table_cpu = ple_gf.read_tensor("per_layer_token_embd.weight", device="cpu", dtype=self.dtype)
-        else:
-            self.ple_layers = set()
-            self.ple_table_cpu = None
+                self.embed_cpu = gf.read_tensor("token_embd.weight", device="cpu", dtype=self.dtype)
 
-        def r_gpu(name: str, dtype=None) -> torch.Tensor:
-            return gf.read_tensor(name, device=self.dev, dtype=dtype or self.dtype).contiguous()
+            if self.ple_layers and ple_gf is not None:
+                self.ple_layer_multipliers = torch.tensor(m[f"{arch}.ple.layer_multipliers"], dtype=torch.long)
+                self.ple_head_vocab_sizes = torch.tensor(m[f"{arch}.ple.head_vocab_sizes"], dtype=torch.long)
+                self.ple_head_offsets = torch.tensor(m[f"{arch}.ple.head_offsets"], dtype=torch.long)
+                self.ple_weight_scale = 1.0  # GGUF PLE table is already pre-scaled
+                pt_type = ple_gf.tensors["per_layer_token_embd.weight"].ggml_type
+                if pt_type == GGML_IQ4_NL:
+                    self.ple_table_cpu = _GGUFRowTable(ple_gf, "per_layer_token_embd.weight", dequant_iq4_nl_rows, self.dtype)
+                elif pt_type == GGML_Q5_K:
+                    self.ple_table_cpu = _GGUFRowTable(ple_gf, "per_layer_token_embd.weight", dequant_q5_k_rows, self.dtype)
+                elif pt_type == GGML_Q4_K:
+                    self.ple_table_cpu = _GGUFRowTable(ple_gf, "per_layer_token_embd.weight", dequant_q4_k_rows, self.dtype)
+                else:
+                    self.ple_table_cpu = ple_gf.read_tensor("per_layer_token_embd.weight", device="cpu", dtype=self.dtype)
+            else:
+                self.ple_layers = set()
+                self.ple_table_cpu = None
 
-        def r_zc_norm(name: str) -> torch.Tensor:
-            # GGUF stores norms (except ssm_norm) as (1 + w); convert to 0-centered w for _zc_norm
-            return (gf.read_tensor(name, device=self.dev, dtype=torch.float32) - 1.0).to(self.dtype).contiguous()
+            def r_gpu(name: str, dtype=None) -> torch.Tensor:
+                return gf.read_tensor(name, device=self.dev, dtype=dtype or self.dtype).contiguous()
 
-        def r_hc(prefix: str) -> dict:
-            return {
-                "norm": r_zc_norm(f"{prefix}_norm.weight"),
-                "down_inj": _pack_dense(r_gpu(f"{prefix}_down_inject.weight"), dense_quant),
-                "up": _pack_dense(r_gpu(f"{prefix}_up.weight"), dense_quant),
+            def r_zc_norm(name: str) -> torch.Tensor:
+                # GGUF stores norms (except ssm_norm) as (1 + w); convert to 0-centered w for _zc_norm
+                return (gf.read_tensor(name, device=self.dev, dtype=torch.float32) - 1.0).to(self.dtype).contiguous()
+
+            def r_hc(prefix: str) -> dict:
+                return {
+                    "norm": r_zc_norm(f"{prefix}_norm.weight"),
+                    "down_inj": _pack_dense(r_gpu(f"{prefix}_down_inject.weight"), dense_quant),
+                    "up": _pack_dense(r_gpu(f"{prefix}_up.weight"), dense_quant),
+                }
+
+            self.lm_head = _pack_dense(r_gpu("output.weight"), dense_quant)
+            self.hc_mixer = {
+                "norm": r_zc_norm("output_hc_norm.weight"),
+                "down": _pack_dense(r_gpu("output_hc_down.weight"), dense_quant),
+                "up": _pack_dense(r_gpu("output_hc_up.weight"), dense_quant),
             }
 
-        self.lm_head = _pack_dense(r_gpu("output.weight"), dense_quant)
-        self.hc_mixer = {
-            "norm": r_zc_norm("output_hc_norm.weight"),
-            "down": _pack_dense(r_gpu("output_hc_down.weight"), dense_quant),
-            "up": _pack_dense(r_gpu("output_hc_up.weight"), dense_quant),
-        }
+            r_hd = self.lv // self.lk
+            self.layers, self.slot = [], []
+            count = {"delta": 0, "attn": 0}
+            with torch.no_grad():
+                for i in range(n_layers):
+                    _chk_cancel()
+                    pct = 18 + int(47 * (i + 1) / max(1, n_layers))
+                    _emit("weights", pct, f"Loading & packing GGUF layer {i + 1}/{n_layers} ({dense_quant})...")
+                    t = self.types[i]
+                    p = f"blk.{i}"
+                    experts = quantize_gguf_experts_to_nvfp4(
+                        gf, f"{p}.ffn_gate_exps.weight", f"{p}.ffn_up_exps.weight", f"{p}.ffn_down_exps.weight",
+                        device=self.dev, chunk_size=16,
+                    )
 
-        r_hd = self.lv // self.lk
-        self.layers, self.slot = [], []
-        count = {"delta": 0, "attn": 0}
-        with torch.no_grad():
-            for i in range(n_layers):
-                t = self.types[i]
-                p = f"blk.{i}"
-                experts = quantize_gguf_experts_to_nvfp4(
-                    gf, f"{p}.ffn_gate_exps.weight", f"{p}.ffn_up_exps.weight", f"{p}.ffn_down_exps.weight",
-                    device=self.dev, chunk_size=16,
-                )
-
-                L = {
-                    "type": t,
-                    "attn_hc": r_hc(f"{p}.hc_attn"),
-                    "mlp_hc": r_hc(f"{p}.hc_ffn"),
-                    "router": r_gpu(f"{p}.ffn_gate_inp.weight"),
-                    "sh_gu_g": _pack_dense(torch.cat([
-                        r_gpu(f"{p}.ffn_gate_shexp.weight"),
-                        r_gpu(f"{p}.ffn_up_shexp.weight"),
-                        r_gpu(f"{p}.ffn_gate_inp_shexp.weight").view(1, -1),
-                    ], dim=0), dense_quant),
-                    "sh_down": _pack_dense(r_gpu(f"{p}.ffn_down_shexp.weight"), dense_quant),
-                    "experts": experts,
-                }
-                if i in self.ple_layers:
-                    L["ple"] = {
-                        "key_proj": _pack_dense(r_gpu(f"{p}.ple_key.weight"), dense_quant),
-                        "value_proj": _pack_dense(r_gpu(f"{p}.ple_value.weight"), dense_quant),
-                        "norm_key": r_zc_norm(f"{p}.ple_norm_key.weight"),
-                        "norm_query": r_zc_norm(f"{p}.ple_norm_query.weight"),
-                        "norm_conv": r_zc_norm(f"{p}.ple_norm_conv.weight"),
-                        "conv1d": r_gpu(f"{p}.ple_conv1d.weight"),
-                    }
-                if t == "delta":
-                    qkv_sz = 2 * self.lk * self.dk
-                    v_sz = self.lv * self.dv
-                    gw = r_gpu(f"{p}.attn_qkv_gate.weight")
-                    qk_w = gw[:qkv_sz]
-                    v_w = _unperm_v_heads(gw[qkv_sz:qkv_sz + v_sz], r_hd, self.lk, dim=0)
-                    z_w = _unperm_v_heads(gw[qkv_sz + v_sz:], r_hd, self.lk, dim=0)
-                    del gw
-                    ba = r_gpu(f"{p}.ssm_beta_alpha.weight")
-                    b_w = _unperm_v_heads(ba[:self.lv], r_hd, self.lk, dim=0)
-                    a_w = _unperm_v_heads(ba[self.lv:], r_hd, self.lk, dim=0)
-                    del ba
-                    out_w = _unperm_v_heads(r_gpu(f"{p}.ssm_out.weight"), r_hd, self.lk, dim=1)
-                    conv_raw = r_gpu(f"{p}.ssm_conv1d.weight")
-                    conv_w = torch.cat([conv_raw[:qkv_sz], _unperm_v_heads(conv_raw[qkv_sz:], r_hd, self.lk, dim=0)], dim=0)
-                    ga_hf = _unperm_v_heads(r_gpu(f"{p}.ssm_a", dtype=torch.float32), r_hd, self.lk, dim=0)
-                    a_log = torch.log((-ga_hf).clamp_min(1e-12)).contiguous()
-                    dt_bias = _unperm_v_heads(r_gpu(f"{p}.ssm_dt.bias", dtype=torch.float32), r_hd, self.lk, dim=0)
-                    L.update({
-                        "qkvzb_a": _pack_dense(torch.cat([qk_w, v_w, z_w, b_w, a_w], dim=0), dense_quant),
-                        "out": _pack_dense(out_w, dense_quant),
-                        "conv": conv_w,
-                        "A_log": a_log,
-                        "dt_bias": dt_bias,
-                        "norm": r_gpu(f"{p}.ssm_norm.weight"),  # 1-centered as stored
-                    })
-                    del qk_w, v_w, z_w, b_w, a_w, out_w, conv_raw
-                else:
-                    L.update({
-                        "qkvi": _pack_dense(torch.cat([
-                            r_gpu(f"{p}.attn_q.weight"),
-                            r_gpu(f"{p}.attn_k.weight"),
-                            r_gpu(f"{p}.attn_v.weight"),
-                            r_gpu(f"{p}.indexer.q_proj.weight"),
-                            r_gpu(f"{p}.indexer.k_proj.weight"),
+                    L = {
+                        "type": t,
+                        "attn_hc": r_hc(f"{p}.hc_attn"),
+                        "mlp_hc": r_hc(f"{p}.hc_ffn"),
+                        "router": r_gpu(f"{p}.ffn_gate_inp.weight"),
+                        "sh_gu_g": _pack_dense(torch.cat([
+                            r_gpu(f"{p}.ffn_gate_shexp.weight"),
+                            r_gpu(f"{p}.ffn_up_shexp.weight"),
+                            r_gpu(f"{p}.ffn_gate_inp_shexp.weight").view(1, -1),
                         ], dim=0), dense_quant),
-                        "o": _pack_dense(r_gpu(f"{p}.attn_output.weight"), dense_quant),
-                        "qn": r_zc_norm(f"{p}.attn_q_norm.weight"),
-                        "kn": r_zc_norm(f"{p}.attn_k_norm.weight"),
-                        "idx_qn": r_zc_norm(f"{p}.indexer.q_norm.weight"),
-                        "idx_kn": r_zc_norm(f"{p}.indexer.k_norm.weight"),
-                    })
-                self.layers.append(L)
-                self.slot.append(count[t])
-                count[t] += 1
-                if (i + 1) % 8 == 0:
-                    torch.cuda.empty_cache()
+                        "sh_down": _pack_dense(r_gpu(f"{p}.ffn_down_shexp.weight"), dense_quant),
+                        "experts": experts,
+                    }
+                    if i in self.ple_layers:
+                        L["ple"] = {
+                            "key_proj": _pack_dense(r_gpu(f"{p}.ple_key.weight"), dense_quant),
+                            "value_proj": _pack_dense(r_gpu(f"{p}.ple_value.weight"), dense_quant),
+                            "norm_key": r_zc_norm(f"{p}.ple_norm_key.weight"),
+                            "norm_query": r_zc_norm(f"{p}.ple_norm_query.weight"),
+                            "norm_conv": r_zc_norm(f"{p}.ple_norm_conv.weight"),
+                            "conv1d": r_gpu(f"{p}.ple_conv1d.weight"),
+                        }
+                    if t == "delta":
+                        qkv_sz = 2 * self.lk * self.dk
+                        v_sz = self.lv * self.dv
+                        gw = r_gpu(f"{p}.attn_qkv_gate.weight")
+                        qk_w = gw[:qkv_sz]
+                        v_w = _unperm_v_heads(gw[qkv_sz:qkv_sz + v_sz], r_hd, self.lk, dim=0)
+                        z_w = _unperm_v_heads(gw[qkv_sz + v_sz:], r_hd, self.lk, dim=0)
+                        del gw
+                        ba = r_gpu(f"{p}.ssm_beta_alpha.weight")
+                        b_w = _unperm_v_heads(ba[:self.lv], r_hd, self.lk, dim=0)
+                        a_w = _unperm_v_heads(ba[self.lv:], r_hd, self.lk, dim=0)
+                        del ba
+                        out_w = _unperm_v_heads(r_gpu(f"{p}.ssm_out.weight"), r_hd, self.lk, dim=1)
+                        conv_raw = r_gpu(f"{p}.ssm_conv1d.weight")
+                        conv_w = torch.cat([conv_raw[:qkv_sz], _unperm_v_heads(conv_raw[qkv_sz:], r_hd, self.lk, dim=0)], dim=0)
+                        ga_hf = _unperm_v_heads(r_gpu(f"{p}.ssm_a", dtype=torch.float32), r_hd, self.lk, dim=0)
+                        a_log = torch.log((-ga_hf).clamp_min(1e-12)).contiguous()
+                        dt_bias = _unperm_v_heads(r_gpu(f"{p}.ssm_dt.bias", dtype=torch.float32), r_hd, self.lk, dim=0)
+                        L.update({
+                            "qkvzb_a": _pack_dense(torch.cat([qk_w, v_w, z_w, b_w, a_w], dim=0), dense_quant),
+                            "out": _pack_dense(out_w, dense_quant),
+                            "conv": conv_w,
+                            "A_log": a_log,
+                            "dt_bias": dt_bias,
+                            "norm": r_gpu(f"{p}.ssm_norm.weight"),  # 1-centered as stored
+                        })
+                        del qk_w, v_w, z_w, b_w, a_w, out_w, conv_raw
+                    else:
+                        L.update({
+                            "qkvi": _pack_dense(torch.cat([
+                                r_gpu(f"{p}.attn_q.weight"),
+                                r_gpu(f"{p}.attn_k.weight"),
+                                r_gpu(f"{p}.attn_v.weight"),
+                                r_gpu(f"{p}.indexer.q_proj.weight"),
+                                r_gpu(f"{p}.indexer.k_proj.weight"),
+                            ], dim=0), dense_quant),
+                            "o": _pack_dense(r_gpu(f"{p}.attn_output.weight"), dense_quant),
+                            "qn": r_zc_norm(f"{p}.attn_q_norm.weight"),
+                            "kn": r_zc_norm(f"{p}.attn_k_norm.weight"),
+                            "idx_qn": r_zc_norm(f"{p}.indexer.q_norm.weight"),
+                            "idx_kn": r_zc_norm(f"{p}.indexer.k_norm.weight"),
+                        })
+                    self.layers.append(L)
+                    self.slot.append(count[t])
+                    count[t] += 1
+                    if (i + 1) % 8 == 0:
+                        torch.cuda.empty_cache()
+                torch.cuda.empty_cache()
+
+            self.rot = int(m[f"{arch}.rope.dimension_count"])
+            self.theta = float(m[f"{arch}.rope.freq_base"])
+            self.n_attn = count["attn"]
+            self.n_delta = count["delta"]
+
+            _chk_cancel()
+            _emit("kv_cache", 70, f"Allocating {kv_mode.upper()} KV cache ({max_len:,} tokens) & DeltaNet state...")
+            self.set_max_len(max_len)
+            self.conv_state = torch.zeros(self.n_delta, 1, conv_dim, self.conv_k - 1, device=self.dev, dtype=self.dtype)
+            self.rec_state = torch.zeros(self.n_delta, 1, self.lv, self.dk, self.dv, device=self.dev, dtype=torch.float32)
+            self._delta_s_conv = torch.empty((1, conv_dim), device=self.dev, dtype=self.dtype)
+            self._delta_s_obuf = torch.empty((1, self.lv, self.dv), device=self.dev, dtype=self.dtype)
+            self._delta_s_on = torch.empty((1, self.lv * self.dv), device=self.dev, dtype=self.dtype)
+            self.ple_conv_state = torch.zeros(1, self.hc_dim, self.ple_conv_state_len, device=self.dev, dtype=self.dtype)
+            self.ple_token_hist = torch.full((self.ngram_size - 1,), self.ple_eos_id, dtype=torch.long)
+
+            self.verify_rows = 0
+            self.extending = False
+            self.fuse = False
+            self.last_hc_hidden = None
+            self.eos_ids: tuple[int, ...] = ()
+            self._eos_idx: torch.Tensor | None = None
+            self.plan = SpecPlan()
+
+            self._mtp_head = None
+            if load_mtp and n_nextn > 0 and f"blk.{n_layers}.nextn.eh_proj.weight" in gf:
+                _chk_cancel()
+                _emit("drafter", 78, "Loading built-in GGUF MTP speculative head...")
+                self._mtp_head = Qwen4MTPHead.from_gguf(self, gf, n_layers, dense_quant=dense_quant)
             torch.cuda.empty_cache()
-
-        self.rot = int(m[f"{arch}.rope.dimension_count"])
-        self.theta = float(m[f"{arch}.rope.freq_base"])
-        self.n_attn = count["attn"]
-        self.n_delta = count["delta"]
-
-        self.set_max_len(max_len)
-        self.conv_state = torch.zeros(self.n_delta, 1, conv_dim, self.conv_k - 1, device=self.dev, dtype=self.dtype)
-        self.rec_state = torch.zeros(self.n_delta, 1, self.lv, self.dk, self.dv, device=self.dev, dtype=torch.float32)
-        self._delta_s_conv = torch.empty((1, conv_dim), device=self.dev, dtype=self.dtype)
-        self._delta_s_obuf = torch.empty((1, self.lv, self.dv), device=self.dev, dtype=self.dtype)
-        self._delta_s_on = torch.empty((1, self.lv * self.dv), device=self.dev, dtype=self.dtype)
-        self.ple_conv_state = torch.zeros(1, self.hc_dim, self.ple_conv_state_len, device=self.dev, dtype=self.dtype)
-        self.ple_token_hist = torch.full((self.ngram_size - 1,), self.ple_eos_id, dtype=torch.long)
-
-        self.verify_rows = 0
-        self.extending = False
-        self.fuse = False
-        self.last_hc_hidden = None
-        self.eos_ids: tuple[int, ...] = ()
-        self._eos_idx: torch.Tensor | None = None
-        self.plan = SpecPlan()
-
-        self._mtp_head = None
-        if load_mtp and n_nextn > 0 and f"blk.{n_layers}.nextn.eh_proj.weight" in gf:
-            self._mtp_head = Qwen4MTPHead.from_gguf(self, gf, n_layers, dense_quant=dense_quant)
-        torch.cuda.empty_cache()
-        guard.assert_no_spill("qwen4_gguf_load")
-        return self
+            guard.assert_no_spill("qwen4_gguf_load")
+            return self
+        except BaseException:
+            for h in getattr(self, "_gguf_handles", ()):
+                try:
+                    h.close()
+                except Exception:
+                    pass
+            release_gpu_objects(self)
+            raise
 
     def compile_step(self, on: bool = True):
         self.fuse = on
@@ -2774,9 +2846,22 @@ class Qwen4MTPHead:
         y = _hc_mix_only(self._g_out_h, self.hc_mixer["norm"], self.hc_mixer["down"], self.hc_mixer["up"], d.hc, d.d, d.eps)
         self._g_out_tok.copy_(d.greedy(_qlinear(y, d.lm_head)))
 
+    def _evict_stale_sparse_graphs(self, cap: int) -> None:
+        stale = [k for k in self._d_graphs if k[2] and k[3] != cap]
+        if stale:
+            for k in stale:
+                del self._d_graphs[k]
+            if self.dec.dev.type == "cuda":
+                torch.cuda.empty_cache()
+
     def _get_d_graph(self, T: int, commit_grp: bool, tail0: int, is_sparse: bool, cap: int):
         key = (1, commit_grp, is_sparse, cap if is_sparse else 0) if T == 1 else (T, tail0 if is_sparse else 0, is_sparse, cap if is_sparse else 0)
         if key not in self._d_graphs:
+            if is_sparse:
+                self._evict_stale_sparse_graphs(cap)
+            dev_idx = self.dec.dev.index if self.dec.dev.index is not None else 0
+            if self.dec.dev.type == "cuda" and vram_stats(dev_idx)["free_gb"] < 1.0:
+                return None
             snap = self.idx_state.snapshot()
             warm = torch.cuda.Stream()
             warm.wait_stream(torch.cuda.current_stream())
@@ -2850,7 +2935,10 @@ class Qwen4MTPHead:
             self._g_base.fill_(p0 // d.idx_cr)
 
         g = self._get_d_graph(T, commit_grp, tail0, is_sparse, cap)
-        g.replay()
+        if g is not None:
+            g.replay()
+        else:
+            self._forward_gpu(T, commit_grp, tail0, cap, is_sparse)
         if T > 1:
             self.idx_state.update(
                 0, self._v_idx_k[:T], self._v_idx_cos[:T], self._v_idx_sin[:T],
@@ -2904,11 +2992,29 @@ class Qwen4MTPSpecRunner:
             }
         return self._s_buf
 
+    def _evict_stale_sparse_graphs(self, cap: int) -> None:
+        evicted = False
+        stale_v = [k for k in self._v_graphs if k[2] and k[3] != cap]
+        for k in stale_v:
+            del self._v_graphs[k]
+            evicted = True
+        stale_s = [k for k in self._s_graphs if k[1] and k[2] != cap]
+        for k in stale_s:
+            del self._s_graphs[k]
+            evicted = True
+        if evicted and self.dec.dev.type == "cuda":
+            torch.cuda.empty_cache()
+
     def _get_step_graph(self, commit_grp: bool, is_sparse: bool, cap: int):
         key = (commit_grp, is_sparse, cap if is_sparse else 0)
         sb = self._ensure_step_buf()
         if key not in self._s_graphs:
             dec = self.dec
+            if is_sparse:
+                self._evict_stale_sparse_graphs(cap)
+            dev_idx = dec.dev.index if dec.dev.index is not None else 0
+            if dec.dev.type == "cuda" and vram_stats(dev_idx)["free_gb"] < 1.0:
+                return None, sb
             snap = dec.snapshot()
             warm = torch.cuda.Stream()
             warm.wait_stream(torch.cuda.current_stream())
@@ -2971,9 +3077,14 @@ class Qwen4MTPSpecRunner:
 
     def _get_verify_graph(self, T: int, tail0_len: int, is_sparse: bool, cap: int):
         key = (T, tail0_len if is_sparse else 0, is_sparse, cap)
+        b = self._ensure_verify_buf(T)
         if key not in self._v_graphs:
             dec = self.dec
-            b = self._ensure_verify_buf(T)
+            if is_sparse:
+                self._evict_stale_sparse_graphs(cap)
+            dev_idx = dec.dev.index if dec.dev.index is not None else 0
+            if dec.dev.type == "cuda" and vram_stats(dev_idx)["free_gb"] < 1.0:
+                return None, b
             snap = dec.snapshot()
             warm = torch.cuda.Stream()
             warm.wait_stream(torch.cuda.current_stream())
@@ -2993,7 +3104,7 @@ class Qwen4MTPSpecRunner:
                 self._v_pool = g.pool()
             self._v_graphs[key] = g
             dec.restore(snap)
-        return self._v_graphs[key], self._ensure_verify_buf(T)
+        return self._v_graphs[key], b
 
     def _mask(self, positions: torch.Tensor) -> torch.Tensor | None:
         end_pos = int(positions[-1]) + 1
@@ -3361,7 +3472,14 @@ class Qwen4MTPSpecRunner:
                     sb["g_idx"].fill_(p // dec.idx_cr)
                     sb["tail_slot"].fill_(p % dec.idx_cr)
                     sg, _ = self._get_step_graph(commit_grp, is_sparse, cap)
-                    sg.replay()
+                    if sg is not None:
+                        sg.replay()
+                    else:
+                        lg = dec.forward_gpu_step(
+                            sb["emb"], sb["ple_emb"], sb["pos"], sb["g_idx"], sb["tail_slot"],
+                            cap, commit_grp, is_sparse,
+                        )
+                        sb["greedy"].copy_(dec.greedy(lg[-1:]))
                     dec.idx_state.cur_len = p + 1
                     nxt = int(sb["greedy"].item())
                     prev_h_buf[:1].copy_(dec._v_hc_out[:1])
@@ -3483,7 +3601,11 @@ class Qwen4MTPSpecRunner:
                 vb["g_base"].fill_(p // dec.idx_cr)
                 vg, _ = self._get_verify_graph(T_v, p % dec.idx_cr, is_sparse, cap)
                 dec._graph_verify_pos0 = p
-                vg.replay()
+                if vg is not None:
+                    vg.replay()
+                else:
+                    lg = dec.forward_gpu_verify(vb["emb"], vb["ple_emb"], vb["pos"], vb["g_base"], p % dec.idx_cr, cap, is_sparse)
+                    vb["greedy"].copy_(dec.greedy(lg))
                 g = vb["greedy"].tolist()
                 vhc = dec._v_hc_out[:T_v]
             else:

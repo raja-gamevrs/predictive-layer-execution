@@ -655,11 +655,15 @@ def _e2m1_f32(q):
 
 
 @triton.autotune(
-    configs=[triton.Config({"BN": bn, "BK": bk}, num_warps=4, num_stages=st) for bn in (16, 32, 64, 128) for bk in (128, 256) for st in (2, 3)],
+    configs=[
+        triton.Config({"BN": 64, "BK": 256}, num_warps=4, num_stages=3),
+        triton.Config({"BN": 32, "BK": 256}, num_warps=4, num_stages=3),
+    ],
     key=["N", "K"])
 @triton.jit
 def _gemm_nvfp4_small(x_ptr, w_ptr, sc_ptr, s2_ptr, y_ptr, M, N, K, BN: tl.constexpr, BK: tl.constexpr):
-    rm = tl.arange(0, 16)
+    m0 = tl.program_id(1) * 16
+    rm = m0 + tl.arange(0, 16)
     rn = tl.program_id(0) * BN + tl.arange(0, BN)
     mmask, nmask = rm < M, rn < N
     half_k = K // 2
@@ -704,6 +708,57 @@ def _gemm_nvfp4_prefill(x_ptr, w_ptr, sc_ptr, s2_ptr, y_ptr, M, N, K, BM: tl.con
     tl.store(y_ptr + rm[:, None] * N + rn[None, :], (acc * s2).to(tl.bfloat16), mask=mmask[:, None] & nmask[None, :])
 
 
+@triton.jit
+def _gemm_nvfp4_1pass_subm(
+    x_ptr, w_ptr, sc_ptr, s2_ptr, y_ptr, M_REAL, N, K,
+    SUB_M: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+):
+    """Single-pass W4A16 NVFP4 reading weights ONCE for SUB_M*16 rows (M <= 32 or 48)."""
+    rn = tl.program_id(0) * BN + tl.arange(0, BN)
+    nmask = rn < N
+    half_k = K // 2
+    ng_k = K // 16
+    rm0 = tl.arange(0, 16)
+    rm1 = 16 + tl.arange(0, 16)
+    rm2 = 32 + tl.arange(0, 16)
+    acc0 = tl.zeros((16, BN), dtype=tl.float32)
+    acc1 = tl.zeros((16, BN), dtype=tl.float32)
+    acc2 = tl.zeros((16, BN), dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        rkb = k0 // 2 + tl.arange(0, BK // 2)
+        rg = k0 // 16 + tl.arange(0, BK // 16)
+        w = tl.load(w_ptr + rn[:, None] * half_k + rkb[None, :], mask=nmask[:, None] & (rkb[None, :] < half_k), other=0, eviction_policy="evict_first")
+        s = tl.load(sc_ptr + rn[:, None] * ng_k + rg[None, :], mask=nmask[:, None] & (rg[None, :] < ng_k), other=0.0, eviction_policy="evict_first")
+        wt = tl.trans(w)
+        rkx = k0 + tl.arange(0, BK)
+        km = rkx[None, :] < K
+        x0 = tl.load(x_ptr + rm0[:, None] * K + rkx[None, :], mask=(rm0[:, None] < M_REAL) & km, other=0.0).to(tl.bfloat16)
+        acc0 = tl.dot_scaled(x0, None, "bf16", wt, s, "e2m1", acc=acc0)
+        if SUB_M >= 2:
+            x1 = tl.load(x_ptr + rm1[:, None] * K + rkx[None, :], mask=(rm1[:, None] < M_REAL) & km, other=0.0).to(tl.bfloat16)
+            acc1 = tl.dot_scaled(x1, None, "bf16", wt, s, "e2m1", acc=acc1)
+        if SUB_M >= 3:
+            x2 = tl.load(x_ptr + rm2[:, None] * K + rkx[None, :], mask=(rm2[:, None] < M_REAL) & km, other=0.0).to(tl.bfloat16)
+            acc2 = tl.dot_scaled(x2, None, "bf16", wt, s, "e2m1", acc=acc2)
+    s2 = tl.load(s2_ptr).to(tl.float32)
+    tl.store(y_ptr + rm0[:, None] * N + rn[None, :], (acc0 * s2).to(tl.bfloat16), mask=(rm0[:, None] < M_REAL) & nmask[None, :])
+    if SUB_M >= 2:
+        tl.store(y_ptr + rm1[:, None] * N + rn[None, :], (acc1 * s2).to(tl.bfloat16), mask=(rm1[:, None] < M_REAL) & nmask[None, :])
+    if SUB_M >= 3:
+        tl.store(y_ptr + rm2[:, None] * N + rn[None, :], (acc2 * s2).to(tl.bfloat16), mask=(rm2[:, None] < M_REAL) & nmask[None, :])
+
+
+def _nvfp4_splitk_policy(N: int, K: int) -> int:
+    """STRICTLY batch-invariant RTX 5090 cold-DRAM split-K policy (depends ONLY on N, K — NEVER M!)."""
+    if K % 512 != 0:
+        return 0
+    if N <= 2048 and K >= 4096:
+        return 4
+    if 2048 < N <= 8704 and K >= 16384:
+        return 2
+    return 0
+
+
 def w4_nvfp4(x: torch.Tensor, w_u8: torch.Tensor, sc_f8: torch.Tensor, scale2: torch.Tensor) -> torch.Tensor:
     """x (..., K) BF16 @ dequant_nvfp4(w_u8, sc_f8, scale2)^T -> (..., N) BF16 via Blackwell sm_120 tl.dot_scaled."""
     orig = x.shape
@@ -711,23 +766,820 @@ def w4_nvfp4(x: torch.Tensor, w_u8: torch.Tensor, sc_f8: torch.Tensor, scale2: t
     x2 = x.contiguous().view(-1, K)
     M = x2.shape[0]
     N = w_u8.shape[0]
+    if M == 1 and x2.is_cuda and (K % 512 == 0):
+        from radan_engine.cuda_jit import has_sm120_jit
+        if has_sm120_jit():
+            from radan_engine.sm120_nvfp4 import nvfp4_gemv_sm120
+            return nvfp4_gemv_sm120(x2, w_u8, sc_f8, scale2, per_row_s2=False, variant="auto").view(*orig[:-1], N)
     y = torch.empty((M, N), device=x.device, dtype=torch.bfloat16)
     if M <= 16:
-        _gemm_nvfp4_small[lambda meta: (triton.cdiv(N, meta["BN"]),)](x2, w_u8, sc_f8, scale2, y, M, N, K)
+        split_k = _nvfp4_splitk_policy(N, K) if x2.is_cuda else 0
+        if split_k > 1:
+            bkey = (x.device, split_k, N)
+            part = _NVFP4_SPLITK_BUFS.get(bkey)
+            if part is None:
+                part = torch.empty((split_k, 16, N), device=x.device, dtype=torch.float32)
+                _NVFP4_SPLITK_BUFS[bkey] = part
+            _gemm_nvfp4_small_splitk[lambda meta: (triton.cdiv(N, meta["BN"]), split_k)](
+                x2, w_u8, sc_f8, part, M, N, K, split_k
+            )
+            _nvfp4_splitk_reduce[(M, triton.cdiv(N, 256))](
+                part, scale2, y, N, SPLIT_K=split_k, BN=256, PER_ROW_S2=False, num_warps=4
+            )
+        else:
+            _gemm_nvfp4_small[lambda meta: (triton.cdiv(N, meta["BN"]), 1)](x2, w_u8, sc_f8, scale2, y, M, N, K)
+    elif M <= 48 and x2.is_cuda and (K % 256 == 0):
+        split_k = _nvfp4_splitk_policy(N, K)
+        if split_k > 1:
+            bkey = (x.device, split_k, N)
+            part = _NVFP4_SPLITK_BUFS.get(bkey)
+            if part is None:
+                part = torch.empty((split_k, 16, N), device=x.device, dtype=torch.float32)
+                _NVFP4_SPLITK_BUFS[bkey] = part
+            for m0 in range(0, M, 16):
+                m1 = min(M, m0 + 16)
+                mc = m1 - m0
+                _gemm_nvfp4_small_splitk[lambda meta: (triton.cdiv(N, meta["BN"]), split_k)](
+                    x2[m0:m1], w_u8, sc_f8, part, mc, N, K, split_k
+                )
+                _nvfp4_splitk_reduce[(mc, triton.cdiv(N, 256))](
+                    part, scale2, y[m0:m1], N, SPLIT_K=split_k, BN=256, PER_ROW_S2=False, num_warps=4
+                )
+        else:
+            sub_m = 2 if M <= 32 else 3
+            bn = 64 if N >= 8192 else 32
+            _gemm_nvfp4_1pass_subm[(triton.cdiv(N, bn),)](
+                x2, w_u8, sc_f8, scale2, y, M, N, K, SUB_M=sub_m, BN=bn, BK=256, num_warps=4, num_stages=2
+            )
+    elif M <= 64:
+        _gemm_nvfp4_small[lambda meta: (triton.cdiv(N, meta["BN"]), triton.cdiv(M, 16))](x2, w_u8, sc_f8, scale2, y, M, N, K)
     else:
         _gemm_nvfp4_prefill[lambda meta: (triton.cdiv(M, meta["BM"]), triton.cdiv(N, meta["BN"]))](x2, w_u8, sc_f8, scale2, y, M, N, K)
     return y.view(*orig[:-1], N)
 
 
+_NVFP4_SPLITK_BUFS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
+
+
 @triton.autotune(
-    configs=[triton.Config({"BN": bn, "BK": bk}, num_warps=4, num_stages=st) for bn in (16, 32, 64) for bk in (128, 256) for st in (2, 3)],
+    configs=[
+        triton.Config({"BN": 64, "BK": 256}, num_warps=4, num_stages=3),
+        triton.Config({"BN": 32, "BK": 256}, num_warps=4, num_stages=3),
+    ],
+    key=["N", "K", "SPLIT_K"])
+@triton.jit
+def _gemm_nvfp4_small_splitk(
+    x_ptr, w_ptr, sc_ptr, part_ptr, M, N, K,
+    SPLIT_K: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    sk = tl.program_id(1)
+    rm = tl.arange(0, 16)
+    rn = pid_n * BN + tl.arange(0, BN)
+    mmask, nmask = rm < M, rn < N
+    half_k = K // 2
+    ng_k = K // 16
+    k_per_sk = K // SPLIT_K
+    k_start = sk * k_per_sk
+    k_end = k_start + k_per_sk
+    acc = tl.zeros((16, BN), dtype=tl.float32)
+    for k_off in range(0, k_per_sk, BK):
+        k0 = k_start + k_off
+        rkx = k0 + tl.arange(0, BK)
+        kmask = rkx < k_end
+        xt = tl.load(x_ptr + rm[:, None] * K + rkx[None, :], mask=mmask[:, None] & kmask[None, :], other=0.0).to(tl.bfloat16)
+        rkb = k0 // 2 + tl.arange(0, BK // 2)
+        bmask = rkb < (k_end // 2)
+        rg = k0 // 16 + tl.arange(0, BK // 16)
+        gmask = rg < (k_end // 16)
+        w = tl.load(w_ptr + rn[:, None] * half_k + rkb[None, :], mask=nmask[:, None] & bmask[None, :], other=0, eviction_policy="evict_first")
+        s = tl.load(sc_ptr + rn[:, None] * ng_k + rg[None, :], mask=nmask[:, None] & gmask[None, :], other=0.0, eviction_policy="evict_first")
+        acc = tl.dot_scaled(xt, None, "bf16", tl.trans(w), s, "e2m1", acc=acc)
+    tl.store(part_ptr + sk * (16 * N) + rm[:, None] * N + rn[None, :], acc, mask=mmask[:, None] & nmask[None, :])
+
+
+@triton.jit
+def _nvfp4_splitk_reduce(
+    part_ptr, s2_ptr, y_ptr, N,
+    SPLIT_K: tl.constexpr, BN: tl.constexpr, PER_ROW_S2: tl.constexpr,
+):
+    m = tl.program_id(0)
+    rn = tl.program_id(1) * BN + tl.arange(0, BN)
+    nmask = rn < N
+    acc = tl.zeros((BN,), dtype=tl.float32)
+    for sk in tl.static_range(SPLIT_K):
+        acc += tl.load(part_ptr + sk * (16 * N) + m * N + rn, mask=nmask, other=0.0)
+    if PER_ROW_S2:
+        s2 = tl.load(s2_ptr + rn, mask=nmask, other=0.0).to(tl.float32)
+        out = (acc * s2).to(tl.bfloat16)
+    else:
+        s2 = tl.load(s2_ptr).to(tl.float32)
+        out = (acc * s2).to(tl.bfloat16)
+    tl.store(y_ptr + m * N + rn, out, mask=nmask)
+
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BN": 64, "BK": 256}, num_warps=4, num_stages=3),
+        triton.Config({"BN": 32, "BK": 256}, num_warps=4, num_stages=3),
+    ],
+    key=["N", "K"])
+@triton.jit
+def _gemm_nvfp4_row_s2_small(x_ptr, w_ptr, sc_ptr, s2_ptr, y_ptr, M, N, K, BN: tl.constexpr, BK: tl.constexpr):
+    m0 = tl.program_id(1) * 16
+    rm = m0 + tl.arange(0, 16)
+    rn = tl.program_id(0) * BN + tl.arange(0, BN)
+    mmask, nmask = rm < M, rn < N
+    half_k = K // 2
+    ng_k = K // 16
+    acc = tl.zeros((16, BN), dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        rkx = k0 + tl.arange(0, BK)
+        xt = tl.load(x_ptr + rm[:, None] * K + rkx[None, :], mask=mmask[:, None] & (rkx[None, :] < K), other=0.0).to(tl.bfloat16)
+        rkb = k0 // 2 + tl.arange(0, BK // 2)
+        bmask = rkb < half_k
+        rg = k0 // 16 + tl.arange(0, BK // 16)
+        gmask = rg < ng_k
+        w = tl.load(w_ptr + rn[:, None] * half_k + rkb[None, :], mask=nmask[:, None] & bmask[None, :], other=0, eviction_policy="evict_first")
+        s = tl.load(sc_ptr + rn[:, None] * ng_k + rg[None, :], mask=nmask[:, None] & gmask[None, :], other=0.0, eviction_policy="evict_first")
+        acc = tl.dot_scaled(xt, None, "bf16", tl.trans(w), s, "e2m1", acc=acc)
+    s2 = tl.load(s2_ptr + rn, mask=nmask, other=0.0).to(tl.float32)
+    tl.store(y_ptr + rm[:, None] * N + rn[None, :], (acc * s2[None, :]).to(tl.bfloat16), mask=mmask[:, None] & nmask[None, :])
+
+
+@triton.autotune(
+    configs=[triton.Config({"BM": 64, "BN": bn, "BK": bk}, num_warps=w, num_stages=st) for bn in (64, 128) for bk in (128, 256) for w in (4, 8) for st in (2, 3)],
+    key=["N", "K"])
+@triton.jit
+def _gemm_nvfp4_row_s2_prefill(x_ptr, w_ptr, sc_ptr, s2_ptr, y_ptr, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    rm = tl.program_id(0) * BM + tl.arange(0, BM)
+    rn = tl.program_id(1) * BN + tl.arange(0, BN)
+    mmask, nmask = rm < M, rn < N
+    half_k = K // 2
+    ng_k = K // 16
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        rkx = k0 + tl.arange(0, BK)
+        xt = tl.load(x_ptr + rm[:, None] * K + rkx[None, :], mask=mmask[:, None] & (rkx[None, :] < K), other=0.0).to(tl.bfloat16)
+        rkb = k0 // 2 + tl.arange(0, BK // 2)
+        bmask = rkb < half_k
+        rg = k0 // 16 + tl.arange(0, BK // 16)
+        gmask = rg < ng_k
+        w = tl.load(w_ptr + rn[:, None] * half_k + rkb[None, :], mask=nmask[:, None] & bmask[None, :], other=0, eviction_policy="evict_first")
+        s = tl.load(sc_ptr + rn[:, None] * ng_k + rg[None, :], mask=nmask[:, None] & gmask[None, :], other=0.0, eviction_policy="evict_first")
+        acc = tl.dot_scaled(xt, None, "bf16", tl.trans(w), s, "e2m1", acc=acc)
+    s2 = tl.load(s2_ptr + rn, mask=nmask, other=0.0).to(tl.float32)
+    tl.store(y_ptr + rm[:, None] * N + rn[None, :], (acc * s2[None, :]).to(tl.bfloat16), mask=mmask[:, None] & nmask[None, :])
+
+
+def w4_nvfp4_row_s2(
+    x: torch.Tensor, w_u8: torch.Tensor, sc_f8: torch.Tensor, row_s2: torch.Tensor
+) -> torch.Tensor:
+    """Fused multi-segment NVFP4 GEMM with per-output-row scale2 (e.g. fused QKVGate or 5-layer context KV)."""
+    orig = x.shape
+    K = orig[-1]
+    x2 = x.contiguous().view(-1, K)
+    M = x2.shape[0]
+    N = w_u8.shape[0]
+    if M == 1 and x2.is_cuda and (K % 512 == 0):
+        from radan_engine.cuda_jit import has_sm120_jit
+        if has_sm120_jit():
+            from radan_engine.sm120_nvfp4 import nvfp4_gemv_sm120
+            return nvfp4_gemv_sm120(x2, w_u8, sc_f8, row_s2, per_row_s2=True, variant="auto").view(*orig[:-1], N)
+    y = torch.empty((M, N), device=x.device, dtype=torch.bfloat16)
+    if M <= 16:
+        split_k = 0
+        if x2.is_cuda and N <= 2048 and K >= 4096 and (K % 256 == 0):
+            split_k = 2
+        if split_k > 1:
+            bkey = (x.device, split_k, N)
+            part = _NVFP4_SPLITK_BUFS.get(bkey)
+            if part is None:
+                part = torch.empty((split_k, 16, N), device=x.device, dtype=torch.float32)
+                _NVFP4_SPLITK_BUFS[bkey] = part
+            _gemm_nvfp4_small_splitk[lambda meta: (triton.cdiv(N, meta["BN"]), split_k)](
+                x2, w_u8, sc_f8, part, M, N, K, split_k
+            )
+            _nvfp4_splitk_reduce[(M, triton.cdiv(N, 256))](
+                part, row_s2, y, N, SPLIT_K=split_k, BN=256, PER_ROW_S2=True, num_warps=4
+            )
+        else:
+            _gemm_nvfp4_row_s2_small[lambda meta: (triton.cdiv(N, meta["BN"]), 1)](x2, w_u8, sc_f8, row_s2, y, M, N, K)
+    elif M <= 64:
+        _gemm_nvfp4_row_s2_small[lambda meta: (triton.cdiv(N, meta["BN"]), triton.cdiv(M, 16))](x2, w_u8, sc_f8, row_s2, y, M, N, K)
+    else:
+        _gemm_nvfp4_row_s2_prefill[lambda meta: (triton.cdiv(M, meta["BM"]), triton.cdiv(N, meta["BN"]))](
+            x2, w_u8, sc_f8, row_s2, y, M, N, K
+        )
+    return y.view(*orig[:-1], N)
+
+
+def _quantize_row_e2m1_block16(x_bf16: torch.Tensor, static_s2: torch.Tensor | None = None):
+    """Quantize BF16 (M, K) into packed NVFP4 E2M1 (U8 [M, K//2]), E4M3 scales (F8_E4M3 [M, K//16]), FP32 per-row s2 (M,)."""
+    M, K = x_bf16.shape
+    y_u8 = torch.empty((M, K // 2), device=x_bf16.device, dtype=torch.uint8)
+    y_sc = torch.empty((M, K // 16), device=x_bf16.device, dtype=torch.float8_e4m3fn)
+    if static_s2 is not None:
+        s2_vec = static_s2.to(torch.float32).reshape(1).expand(M).contiguous()
+    else:
+        amax = x_bf16.abs().amax(dim=-1).to(torch.float32)
+        s2_vec = torch.clamp(amax / (6.0 * 448.0), min=1e-12).contiguous()
+    ng = K // 16
+    _quant_nvfp4_act_kern[(M, triton.cdiv(ng, 16))](
+        x_bf16.contiguous(), y_u8, y_sc, s2_vec, K, ng, BLOCK_G=16, num_warps=4
+    )
+    return y_u8, y_sc, s2_vec
+
+
+@triton.jit
+def _f32_to_e2m1_code(v):
+    """Round float32 value v (assumed already scaled into [-6, 6]) to 4-bit E2M1 nibble (0..15)."""
+    sign = tl.where(v < 0.0, 8, 0)
+    av = tl.abs(v)
+    # Midpoints between E2M1 magnitudes [0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]:
+    # [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0]
+    mag = (
+        (av >= 0.25).to(tl.int32)
+        + (av >= 0.75).to(tl.int32)
+        + (av >= 1.25).to(tl.int32)
+        + (av >= 1.75).to(tl.int32)
+        + (av >= 2.5).to(tl.int32)
+        + (av >= 3.5).to(tl.int32)
+        + (av >= 5.0).to(tl.int32)
+    )
+    return (sign | mag).to(tl.uint8)
+
+
+@triton.jit
+def _quant_nvfp4_act_kern(x_ptr, y_u8_ptr, y_sc_ptr, s2_ptr, K, NG, BLOCK_G: tl.constexpr):
+    m = tl.program_id(0)
+    g0 = tl.program_id(1) * BLOCK_G
+    rg = g0 + tl.arange(0, BLOCK_G)
+    gmask = rg < NG
+    s2 = tl.load(s2_ptr + m).to(tl.float32)
+    inv_s2 = tl.where(s2 > 0.0, 1.0 / s2, 0.0)
+
+    ev = tl.arange(0, 8)
+    idx_even = rg[:, None] * 16 + ev[None, :] * 2
+    idx_odd = idx_even + 1
+    mask2 = gmask[:, None] & (idx_odd < K)
+    x_e = tl.load(x_ptr + m * K + idx_even, mask=mask2, other=0.0).to(tl.float32)
+    x_o = tl.load(x_ptr + m * K + idx_odd, mask=mask2, other=0.0).to(tl.float32)
+
+    amax_g = tl.maximum(tl.max(tl.abs(x_e), axis=1), tl.max(tl.abs(x_o), axis=1))
+    sc_raw = tl.minimum(amax_g * inv_s2 * (1.0 / 6.0), 448.0)
+    sc_f8 = sc_raw.to(tl.float8e4nv)
+    tl.store(y_sc_ptr + m * NG + rg, sc_f8, mask=gmask)
+
+    sc_q = sc_f8.to(tl.float32) * s2
+    inv_sc = tl.where(sc_q > 1e-12, 1.0 / sc_q, 0.0)[:, None]
+    q_e = _f32_to_e2m1_code(x_e * inv_sc)
+    q_o = _f32_to_e2m1_code(x_o * inv_sc)
+    packed = q_e | (q_o << 4)
+    out_b = rg[:, None] * 8 + ev[None, :]
+    tl.store(y_u8_ptr + m * (K // 2) + out_b, packed, mask=mask2)
+
+
+@triton.autotune(
+    configs=[triton.Config({"BM": bm, "BN": bn, "BK": bk}, num_warps=w, num_stages=st) for bm in (64, 128) for bn in (64, 128) for bk in (128, 256) for w in (4, 8) for st in (2, 3)],
+    key=["N", "K"])
+@triton.jit
+def _gemm_w4a4_nvfp4_prefill(
+    xq_ptr, xs_ptr, xs2_ptr, w_ptr, ws_ptr, ws2_ptr, y_ptr, M, N, K,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+):
+    rm = tl.program_id(0) * BM + tl.arange(0, BM)
+    rn = tl.program_id(1) * BN + tl.arange(0, BN)
+    mmask, nmask = rm < M, rn < N
+    half_k = K // 2
+    ng_k = K // 16
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        rkb = k0 // 2 + tl.arange(0, BK // 2)
+        bmask = rkb < half_k
+        rg = k0 // 16 + tl.arange(0, BK // 16)
+        gmask = rg < ng_k
+        xa = tl.load(xq_ptr + rm[:, None] * half_k + rkb[None, :], mask=mmask[:, None] & bmask[None, :], other=0)
+        sa = tl.load(xs_ptr + rm[:, None] * ng_k + rg[None, :], mask=mmask[:, None] & gmask[None, :], other=0.0)
+        wb = tl.load(w_ptr + rn[:, None] * half_k + rkb[None, :], mask=nmask[:, None] & bmask[None, :], other=0, eviction_policy="evict_first")
+        sb = tl.load(ws_ptr + rn[:, None] * ng_k + rg[None, :], mask=nmask[:, None] & gmask[None, :], other=0.0, eviction_policy="evict_first")
+        acc = tl.dot_scaled(xa, sa, "e2m1", tl.trans(wb), sb, "e2m1", acc=acc)
+    xs2_row = tl.load(xs2_ptr + rm, mask=mmask, other=0.0).to(tl.float32)
+    ws2 = tl.load(ws2_ptr).to(tl.float32)
+    scale = xs2_row[:, None] * ws2
+    tl.store(y_ptr + rm[:, None] * N + rn[None, :], (acc * scale).to(tl.bfloat16), mask=mmask[:, None] & nmask[None, :])
+
+
+def swizzle_nvfp4_scales_32_4_4(sc_f8: torch.Tensor) -> torch.Tensor:
+    """Pack (R, G) float8_e4m3fn NVFP4 block-16 scales into flat cuBLASLt SWIZZLE_32_4_4 layout."""
+    R, G = sc_f8.shape
+    R_pad = ((R + 127) // 128) * 128
+    G_pad = ((G + 3) // 4) * 4
+    if R_pad != R or G_pad != G:
+        sc_p = torch.zeros((R_pad, G_pad), device=sc_f8.device, dtype=sc_f8.dtype)
+        sc_p[:R, :G] = sc_f8
+    else:
+        sc_p = sc_f8
+    return (
+        sc_p.view(R_pad // 128, 4, 32, G_pad // 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .contiguous()
+        .view(-1)
+    )
+
+
+@triton.jit
+def _quant_nvfp4_act_swiz_kern(
+    x_ptr, y_u8_ptr, y_swiz_ptr, s2_ptr, K, NG, N_G4,
+    BLOCK_G: tl.constexpr,
+):
+    """Quantize BF16 (M, K) -> packed E2M1 + SWIZZLE_32_4_4 E4M3 scales in ONE kernel."""
+    m = tl.program_id(0)
+    g0 = tl.program_id(1) * BLOCK_G
+    rg = g0 + tl.arange(0, BLOCK_G)
+    gmask = rg < NG
+    s2 = tl.load(s2_ptr + m).to(tl.float32)
+    inv_s2 = tl.where(s2 > 0.0, 1.0 / s2, 0.0)
+
+    ev = tl.arange(0, 8)
+    idx_even = rg[:, None] * 16 + ev[None, :] * 2
+    idx_odd = idx_even + 1
+    mask2 = gmask[:, None] & (idx_odd < K)
+    x_e = tl.load(x_ptr + m * K + idx_even, mask=mask2, other=0.0).to(tl.float32)
+    x_o = tl.load(x_ptr + m * K + idx_odd, mask=mask2, other=0.0).to(tl.float32)
+
+    amax_g = tl.maximum(tl.max(tl.abs(x_e), axis=1), tl.max(tl.abs(x_o), axis=1))
+    sc_raw = tl.minimum(amax_g * inv_s2 * (1.0 / 6.0), 448.0)
+    sc_f8 = sc_raw.to(tl.float8e4nv)
+    # SWIZZLE_32_4_4 destination index for (row=m, group=rg)
+    s_idx = ((m // 128) * N_G4 + (rg >> 2)) * 512 + (m & 31) * 16 + ((m & 127) >> 5) * 4 + (rg & 3)
+    tl.store(y_swiz_ptr + s_idx, sc_f8, mask=gmask)
+
+    sc_q = sc_f8.to(tl.float32) * s2
+    inv_sc = tl.where(sc_q > 1e-12, 1.0 / sc_q, 0.0)[:, None]
+    packed = _f32_to_e2m1_code(x_e * inv_sc) | (_f32_to_e2m1_code(x_o * inv_sc) << 4)
+    tl.store(y_u8_ptr + m * (K // 2) + rg[:, None] * 8 + ev[None, :], packed, mask=mask2)
+
+
+@triton.jit
+def _swiglu_quant_nvfp4_swiz_kern(
+    g_ptr, u_ptr, y_u8_ptr, y_swiz_ptr, s2_ptr, K, NG, N_G4,
+    BLOCK_G: tl.constexpr,
+):
+    """Fused silu(g) * u + dynamic NVFP4 E2M1 + SWIZZLE_32_4_4 quant in ONE pass."""
+    m = tl.program_id(0)
+    g0 = tl.program_id(1) * BLOCK_G
+    rg = g0 + tl.arange(0, BLOCK_G)
+    gmask = rg < NG
+    s2 = tl.load(s2_ptr + m).to(tl.float32)
+    inv_s2 = tl.where(s2 > 0.0, 1.0 / s2, 0.0)
+
+    ev = tl.arange(0, 8)
+    idx_even = rg[:, None] * 16 + ev[None, :] * 2
+    idx_odd = idx_even + 1
+    mask2 = gmask[:, None] & (idx_odd < K)
+    ge = tl.load(g_ptr + m * K + idx_even, mask=mask2, other=0.0).to(tl.float32)
+    ue = tl.load(u_ptr + m * K + idx_even, mask=mask2, other=0.0).to(tl.float32)
+    go = tl.load(g_ptr + m * K + idx_odd, mask=mask2, other=0.0).to(tl.float32)
+    uo = tl.load(u_ptr + m * K + idx_odd, mask=mask2, other=0.0).to(tl.float32)
+    x_e = ge * tl.sigmoid(ge) * ue
+    x_o = go * tl.sigmoid(go) * uo
+
+    amax_g = tl.maximum(tl.max(tl.abs(x_e), axis=1), tl.max(tl.abs(x_o), axis=1))
+    sc_raw = tl.minimum(amax_g * inv_s2 * (1.0 / 6.0), 448.0)
+    sc_f8 = sc_raw.to(tl.float8e4nv)
+    s_idx = ((m // 128) * N_G4 + (rg >> 2)) * 512 + (m & 31) * 16 + ((m & 127) >> 5) * 4 + (rg & 3)
+    tl.store(y_swiz_ptr + s_idx, sc_f8, mask=gmask)
+
+    sc_q = sc_f8.to(tl.float32) * s2
+    inv_sc = tl.where(sc_q > 1e-12, 1.0 / sc_q, 0.0)[:, None]
+    packed = _f32_to_e2m1_code(x_e * inv_sc) | (_f32_to_e2m1_code(x_o * inv_sc) << 4)
+    tl.store(y_u8_ptr + m * (K // 2) + rg[:, None] * 8 + ev[None, :], packed, mask=mask2)
+
+
+@triton.jit
+def _post_scale_rows_kern(y_ptr, xs2_ptr, ws2_ptr, M, N, BLOCK: tl.constexpr):
+    m = tl.program_id(0)
+    cb = tl.program_id(1)
+    offs = cb * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < N
+    sc = tl.load(xs2_ptr + m).to(tl.float32) * tl.load(ws2_ptr).to(tl.float32)
+    v = tl.load(y_ptr + m * N + offs, mask=mask, other=0.0).to(tl.float32) * sc
+    tl.store(y_ptr + m * N + offs, v.to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def _quant_nvfp4_act_swiz_1pass_kern(
+    x_ptr, y_u8_ptr, y_swiz_ptr, s2_out_ptr, K, NG, N_G4,
+    BLOCK_G: tl.constexpr,
+):
+    """1-launch per-row amax + NVFP4 E2M1 + SWIZZLE_32_4_4 quant (eliminates separate amax kernel!)."""
+    m = tl.program_id(0)
+    ev = tl.arange(0, 8)
+    row_amax = 0.0
+    for g0 in range(0, NG, BLOCK_G):
+        rg = g0 + tl.arange(0, BLOCK_G)
+        gmask = rg < NG
+        idx_even = rg[:, None] * 16 + ev[None, :] * 2
+        idx_odd = idx_even + 1
+        mask2 = gmask[:, None] & (idx_odd < K)
+        x_e = tl.load(x_ptr + m * K + idx_even, mask=mask2, other=0.0).to(tl.float32)
+        x_o = tl.load(x_ptr + m * K + idx_odd, mask=mask2, other=0.0).to(tl.float32)
+        cur = tl.max(tl.maximum(tl.abs(x_e), tl.abs(x_o)))
+        row_amax = tl.maximum(row_amax, cur)
+    s2 = tl.maximum(row_amax * (1.0 / (6.0 * 448.0)), 1e-12)
+    inv_s2 = 1.0 / s2
+    tl.store(s2_out_ptr + m, s2)
+    m_base = ((m // 128) * N_G4) * 512 + (m & 31) * 16 + ((m & 127) >> 5) * 4
+    for g0 in range(0, NG, BLOCK_G):
+        rg = g0 + tl.arange(0, BLOCK_G)
+        gmask = rg < NG
+        idx_even = rg[:, None] * 16 + ev[None, :] * 2
+        idx_odd = idx_even + 1
+        mask2 = gmask[:, None] & (idx_odd < K)
+        x_e = tl.load(x_ptr + m * K + idx_even, mask=mask2, other=0.0).to(tl.float32)
+        x_o = tl.load(x_ptr + m * K + idx_odd, mask=mask2, other=0.0).to(tl.float32)
+        amax_g = tl.maximum(tl.max(tl.abs(x_e), axis=1), tl.max(tl.abs(x_o), axis=1))
+        sc_raw = tl.minimum(amax_g * inv_s2 * (1.0 / 6.0), 448.0)
+        sc_f8 = sc_raw.to(tl.float8e4nv)
+        s_idx = m_base + (rg >> 2) * 512 + (rg & 3)
+        tl.store(y_swiz_ptr + s_idx, sc_f8, mask=gmask)
+        sc_q = sc_f8.to(tl.float32) * s2
+        inv_sc = tl.where(sc_q > 1e-12, 1.0 / sc_q, 0.0)[:, None]
+        packed = _f32_to_e2m1_code(x_e * inv_sc) | (_f32_to_e2m1_code(x_o * inv_sc) << 4)
+        tl.store(y_u8_ptr + m * (K // 2) + rg[:, None] * 8 + ev[None, :], packed, mask=mask2)
+
+
+@triton.jit
+def _swiglu_quant_nvfp4_swiz_1pass_kern(
+    g_ptr, u_ptr, y_u8_ptr, y_swiz_ptr, s2_out_ptr, K, NG, N_G4,
+    BLOCK_G: tl.constexpr,
+):
+    """1-launch fused silu(g)*u + per-row amax + NVFP4 E2M1 + SWIZZLE_32_4_4 quant (zero intermediate!)."""
+    m = tl.program_id(0)
+    ev = tl.arange(0, 8)
+    row_amax = 0.0
+    for g0 in range(0, NG, BLOCK_G):
+        rg = g0 + tl.arange(0, BLOCK_G)
+        gmask = rg < NG
+        idx_even = rg[:, None] * 16 + ev[None, :] * 2
+        idx_odd = idx_even + 1
+        mask2 = gmask[:, None] & (idx_odd < K)
+        ge = tl.load(g_ptr + m * K + idx_even, mask=mask2, other=0.0).to(tl.float32)
+        ue = tl.load(u_ptr + m * K + idx_even, mask=mask2, other=0.0).to(tl.float32)
+        go = tl.load(g_ptr + m * K + idx_odd, mask=mask2, other=0.0).to(tl.float32)
+        uo = tl.load(u_ptr + m * K + idx_odd, mask=mask2, other=0.0).to(tl.float32)
+        x_e = ge * tl.sigmoid(ge) * ue
+        x_o = go * tl.sigmoid(go) * uo
+        cur = tl.max(tl.maximum(tl.abs(x_e), tl.abs(x_o)))
+        row_amax = tl.maximum(row_amax, cur)
+    s2 = tl.maximum(row_amax * (1.0 / (6.0 * 448.0)), 1e-12)
+    inv_s2 = 1.0 / s2
+    tl.store(s2_out_ptr + m, s2)
+    m_base = ((m // 128) * N_G4) * 512 + (m & 31) * 16 + ((m & 127) >> 5) * 4
+    for g0 in range(0, NG, BLOCK_G):
+        rg = g0 + tl.arange(0, BLOCK_G)
+        gmask = rg < NG
+        idx_even = rg[:, None] * 16 + ev[None, :] * 2
+        idx_odd = idx_even + 1
+        mask2 = gmask[:, None] & (idx_odd < K)
+        ge = tl.load(g_ptr + m * K + idx_even, mask=mask2, other=0.0).to(tl.float32)
+        ue = tl.load(u_ptr + m * K + idx_even, mask=mask2, other=0.0).to(tl.float32)
+        go = tl.load(g_ptr + m * K + idx_odd, mask=mask2, other=0.0).to(tl.float32)
+        uo = tl.load(u_ptr + m * K + idx_odd, mask=mask2, other=0.0).to(tl.float32)
+        x_e = ge * tl.sigmoid(ge) * ue
+        x_o = go * tl.sigmoid(go) * uo
+        amax_g = tl.maximum(tl.max(tl.abs(x_e), axis=1), tl.max(tl.abs(x_o), axis=1))
+        sc_raw = tl.minimum(amax_g * inv_s2 * (1.0 / 6.0), 448.0)
+        sc_f8 = sc_raw.to(tl.float8e4nv)
+        s_idx = m_base + (rg >> 2) * 512 + (rg & 3)
+        tl.store(y_swiz_ptr + s_idx, sc_f8, mask=gmask)
+        sc_q = sc_f8.to(tl.float32) * s2
+        inv_sc = tl.where(sc_q > 1e-12, 1.0 / sc_q, 0.0)[:, None]
+        packed = _f32_to_e2m1_code(x_e * inv_sc) | (_f32_to_e2m1_code(x_o * inv_sc) << 4)
+        tl.store(y_u8_ptr + m * (K // 2) + rg[:, None] * 8 + ev[None, :], packed, mask=mask2)
+
+
+def quantize_nvfp4_act_swizzled(
+    x_bf16: torch.Tensor, static_s2: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize BF16 (M, K) into (x_fp4 [M, K//2] float4_e2m1fn_x2, swizzled E4M3 scales, fp32 s2 [M])."""
+    M, K = x_bf16.shape
+    ng = K // 16
+    m_pad = ((M + 127) // 128) * 128
+    g_pad = ((ng + 3) // 4) * 4
+    y_u8 = torch.empty((M, K // 2), device=x_bf16.device, dtype=torch.uint8)
+    y_sw = torch.zeros((m_pad * g_pad,), device=x_bf16.device, dtype=torch.float8_e4m3fn)
+    if static_s2 is not None:
+        s2_vec = static_s2.to(torch.float32).reshape(1).expand(M).contiguous()
+        _quant_nvfp4_act_swiz_kern[(M, triton.cdiv(ng, 16))](
+            x_bf16.contiguous(), y_u8, y_sw, s2_vec, K, ng, g_pad // 4, BLOCK_G=16, num_warps=4
+        )
+    else:
+        s2_vec = torch.empty((M,), device=x_bf16.device, dtype=torch.float32)
+        _quant_nvfp4_act_swiz_1pass_kern[(M,)](
+            x_bf16.contiguous(), y_u8, y_sw, s2_vec, K, ng, g_pad // 4, BLOCK_G=32, num_warps=4
+        )
+    return y_u8.view(torch.float4_e2m1fn_x2), y_sw, s2_vec
+
+
+def swiglu_quant_nvfp4_swizzled(
+    g: torch.Tensor, u: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """1-launch fused silu(g) * u + dynamic NVFP4 swizzled quant -> (fp4, swiz_scales, s2) with ZERO BF16 temp."""
+    gc = g.contiguous()
+    uc = u.contiguous()
+    M, K = gc.shape
+    ng = K // 16
+    m_pad = ((M + 127) // 128) * 128
+    g_pad = ((ng + 3) // 4) * 4
+    y_u8 = torch.empty((M, K // 2), device=gc.device, dtype=torch.uint8)
+    y_sw = torch.zeros((m_pad * g_pad,), device=gc.device, dtype=torch.float8_e4m3fn)
+    s2_vec = torch.empty((M,), device=gc.device, dtype=torch.float32)
+    _swiglu_quant_nvfp4_swiz_1pass_kern[(M,)](
+        gc, uc, y_u8, y_sw, s2_vec, K, ng, g_pad // 4, BLOCK_G=32, num_warps=4
+    )
+    return y_u8.view(torch.float4_e2m1fn_x2), y_sw, s2_vec
+
+
+def w4a4_nvfp4_prequant(
+    xq_fp4: torch.Tensor,
+    xs_swiz: torch.Tensor,
+    xs2: torch.Tensor,
+    w_u8: torch.Tensor,
+    w_swiz: torch.Tensor,
+    ws2: torch.Tensor,
+) -> torch.Tensor:
+    """Blackwell sm_120 cuBLASLt NVFP4 GEMM reusing pre-quantized swizzled activations (910+ TFLOPS)."""
+    M = xq_fp4.shape[0]
+    N = w_u8.shape[0]
+    y = torch.nn.functional.scaled_mm(
+        xq_fp4,
+        w_u8.view(torch.float4_e2m1fn_x2).t(),
+        scale_a=xs_swiz,
+        scale_recipe_a=torch.nn.functional.ScalingType.BlockWise1x16,
+        scale_b=w_swiz,
+        scale_recipe_b=torch.nn.functional.ScalingType.BlockWise1x16,
+        swizzle_a=torch.nn.functional.SwizzleType.SWIZZLE_32_4_4,
+        swizzle_b=torch.nn.functional.SwizzleType.SWIZZLE_32_4_4,
+        output_dtype=torch.bfloat16,
+    )
+    _post_scale_rows_kern[(M, triton.cdiv(N, 512))](y, xs2, ws2, M, N, BLOCK=512, num_warps=4)
+    return y
+
+
+def w4a4_nvfp4_cublas(
+    x: torch.Tensor,
+    w_u8: torch.Tensor,
+    sc_f8: torch.Tensor,
+    scale2: torch.Tensor,
+    w_swiz: torch.Tensor | None = None,
+    input_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fast Blackwell cuBLASLt FP4 W4A4 GEMM (falls back to Triton w4_nvfp4 for M < 32)."""
+    orig = x.shape
+    K = orig[-1]
+    x2 = x.contiguous().view(-1, K)
+    M = x2.shape[0]
+    N = w_u8.shape[0]
+    if M < 32 or (not x2.is_cuda) or (K % 64 != 0) or (N % 128 != 0) or (w_swiz is None):
+        return w4_nvfp4(x2, w_u8, sc_f8, scale2).view(*orig[:-1], N)
+    xq, xs, xs2 = quantize_nvfp4_act_swizzled(x2, static_s2=input_scale)
+    y = w4a4_nvfp4_prequant(xq, xs, xs2, w_u8, w_swiz, scale2)
+    return y.view(*orig[:-1], N)
+
+
+def w4a4_nvfp4(
+    x: torch.Tensor,
+    w_u8: torch.Tensor,
+    sc_f8: torch.Tensor,
+    scale2: torch.Tensor,
+    input_scale: torch.Tensor | None = None,
+    w_swiz: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Blackwell sm_120 W4A4 NVFP4 tensor-core prefill GEMM (cuBLASLt when w_swiz provided, else Triton)."""
+    orig = x.shape
+    K = orig[-1]
+    x2 = x.contiguous().view(-1, K)
+    M = x2.shape[0]
+    N = w_u8.shape[0]
+    if M < 64 or (not x2.is_cuda) or (K % 128 != 0):
+        return w4_nvfp4(x2, w_u8, sc_f8, scale2).view(*orig[:-1], N)
+    if w_swiz is not None and (N % 128 == 0):
+        xq, xs, xs2 = quantize_nvfp4_act_swizzled(x2, static_s2=input_scale)
+        return w4a4_nvfp4_prequant(xq, xs, xs2, w_u8, w_swiz, scale2).view(*orig[:-1], N)
+    xq, xs, xs2 = _quantize_row_e2m1_block16(x2, static_s2=input_scale)
+    y = torch.empty((M, N), device=x.device, dtype=torch.bfloat16)
+    _gemm_w4a4_nvfp4_prefill[lambda meta: (triton.cdiv(M, meta["BM"]), triton.cdiv(N, meta["BN"]))](
+        xq, xs, xs2, w_u8, sc_f8, scale2, y, M, N, K
+    )
+    return y.view(*orig[:-1], N)
+
+
+@triton.jit
+def _nvfp4_embed_lookup_kern(
+    ids_ptr, w_ptr, sc_ptr, s2_ptr, y_ptr, K, eps,
+    APPLY_NORM: tl.constexpr, BLOCK_G: tl.constexpr,
+):
+    m = tl.program_id(0)
+    tok = tl.load(ids_ptr + m)
+    half_k = K // 2
+    ng_k = K // 16
+    s2 = tl.load(s2_ptr).to(tl.float32)
+
+    if APPLY_NORM:
+        sum_sq = tl.zeros((1,), dtype=tl.float32)
+        for g0 in range(0, ng_k, BLOCK_G):
+            rg = g0 + tl.arange(0, BLOCK_G)
+            gmask = rg < ng_k
+            sc = tl.load(sc_ptr + tok * ng_k + rg, mask=gmask, other=0.0).to(tl.float32) * s2
+            bi = tl.arange(0, 8)
+            wb = tl.load(w_ptr + tok * half_k + rg[:, None] * 8 + bi[None, :], mask=gmask[:, None], other=0).to(tl.int32)
+            v_lo = _e2m1_f32(wb & 15) * sc[:, None]
+            v_hi = _e2m1_f32(wb >> 4) * sc[:, None]
+            sum_sq += tl.sum(v_lo * v_lo + v_hi * v_hi)
+        inv = 1.0 / tl.sqrt(sum_sq / K + eps)
+    else:
+        inv = 1.0
+
+    for g0 in range(0, ng_k, BLOCK_G):
+        rg = g0 + tl.arange(0, BLOCK_G)
+        gmask = rg < ng_k
+        sc = tl.load(sc_ptr + tok * ng_k + rg, mask=gmask, other=0.0).to(tl.float32) * s2 * inv
+        bi = tl.arange(0, 8)
+        wb = tl.load(w_ptr + tok * half_k + rg[:, None] * 8 + bi[None, :], mask=gmask[:, None], other=0).to(tl.int32)
+        v_lo = (_e2m1_f32(wb & 15) * sc[:, None]).to(tl.bfloat16)
+        v_hi = (_e2m1_f32(wb >> 4) * sc[:, None]).to(tl.bfloat16)
+        out_base = y_ptr + m * K + rg[:, None] * 16 + bi[None, :] * 2
+        tl.store(out_base, v_lo, mask=gmask[:, None])
+        tl.store(out_base + 1, v_hi, mask=gmask[:, None])
+
+
+def nvfp4_embed_lookup(
+    tok_ids: torch.Tensor,
+    w_u8: torch.Tensor,
+    sc_f8: torch.Tensor,
+    scale2: torch.Tensor,
+    apply_norm: bool = False,
+    eps: float = 1e-5,
+) -> torch.Tensor:
+    """Gather token embeddings directly from ModelOpt NVFP4 table with optional scaleless RMSNorm."""
+    orig = tok_ids.shape
+    flat = tok_ids.contiguous().view(-1)
+    M = flat.shape[0]
+    K = w_u8.shape[1] * 2
+    y = torch.empty((M, K), device=w_u8.device, dtype=torch.bfloat16)
+    _nvfp4_embed_lookup_kern[(M,)](
+        flat, w_u8, sc_f8, scale2, y, K, eps, APPLY_NORM=apply_norm, BLOCK_G=64, num_warps=4
+    )
+    return y.view(*orig, K)
+
+
+@triton.jit
+def _sandwich_add_rms_norm_f32_kernel(
+    h_ptr, a_ptr, wp_ptr, wn_ptr, h2_ptr, xn_ptr, D, eps_post, eps_next,
+    HAS_WN: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_D)
+    m = offs < D
+    base = row * D + offs
+    hf = tl.load(h_ptr + base, mask=m, other=0.0).to(tl.float32)
+    af = tl.load(a_ptr + base, mask=m, other=0.0).to(tl.float32)
+    inv_a = 1.0 / tl.sqrt(tl.sum(af * af, axis=0) / D + eps_post)
+    wp = tl.load(wp_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    an_bf = (af * inv_a * wp).to(tl.bfloat16)
+    h2_bf = (hf + an_bf.to(tl.float32)).to(tl.bfloat16)
+    tl.store(h2_ptr + base, h2_bf, mask=m)
+    h2f = h2_bf.to(tl.float32)
+    inv_n = 1.0 / tl.sqrt(tl.sum(h2f * h2f, axis=0) / D + eps_next)
+    xn = h2f * inv_n
+    if HAS_WN:
+        xn = xn * tl.load(wn_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    tl.store(xn_ptr + base, xn.to(tl.bfloat16), mask=m)
+
+
+def sandwich_add_rms_norm_f32(
+    h: torch.Tensor,
+    a: torch.Tensor,
+    w_post: torch.Tensor,
+    w_next: torch.Tensor | None,
+    eps_post: float = 1e-8,
+    eps_next: float = 1e-5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused h2 = h + rms_norm(a, w_post, eps_post), xn = rms_norm(h2, w_next, eps_next) in FP32."""
+    orig = h.shape
+    D = orig[-1]
+    M = h.numel() // D
+    h2 = torch.empty_like(h, dtype=torch.bfloat16)
+    xn = torch.empty_like(h, dtype=torch.bfloat16)
+    bd = triton.next_power_of_2(D)
+    nw = 8 if bd >= 2048 else 4
+    wn = w_next if w_next is not None else h
+    _sandwich_add_rms_norm_f32_kernel[(M,)](
+        h.contiguous(), a.contiguous(), w_post, wn, h2, xn, D, eps_post, eps_next,
+        HAS_WN=(w_next is not None), BLOCK_D=bd, num_warps=nw,
+    )
+    return h2, xn
+
+
+@triton.jit
+def _qk_norm_rope_f32_kernel(
+    q_ptr, k_ptr, cos_ptr, sin_ptr, pos_ptr, qo_ptr, ko_ptr,
+    T, NH, NKV, sq_t, sq_h, sk_t, sk_h, q_scale, eps,
+    HD: tl.constexpr, HALF: tl.constexpr, USE_ROPE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    t = pid // (NH + NKV)
+    h_all = pid % (NH + NKV)
+    is_q = h_all < NH
+    h = tl.where(is_q, h_all, h_all - NH)
+    d = tl.arange(0, HALF)
+    if is_q:
+        base = t * sq_t + h * sq_h
+        x1 = tl.load(q_ptr + base + d).to(tl.float32)
+        x2 = tl.load(q_ptr + base + HALF + d).to(tl.float32)
+        inv = 1.0 / tl.sqrt((tl.sum(x1 * x1 + x2 * x2, axis=0)) / HD + eps)
+        x1 = x1 * inv * q_scale
+        x2 = x2 * inv * q_scale
+        if USE_ROPE:
+            p = tl.load(pos_ptr + t)
+            c1 = tl.load(cos_ptr + p * HD + d).to(tl.float32)
+            s1 = tl.load(sin_ptr + p * HD + d).to(tl.float32)
+            o1 = x1 * c1 - x2 * s1
+            o2 = x2 * c1 + x1 * s1
+        else:
+            o1, o2 = x1, x2
+        tl.store(qo_ptr + (h * T + t) * HD + d, o1.to(tl.bfloat16))
+        tl.store(qo_ptr + (h * T + t) * HD + HALF + d, o2.to(tl.bfloat16))
+    else:
+        base = t * sk_t + h * sk_h
+        x1 = tl.load(k_ptr + base + d).to(tl.float32)
+        x2 = tl.load(k_ptr + base + HALF + d).to(tl.float32)
+        inv = 1.0 / tl.sqrt((tl.sum(x1 * x1 + x2 * x2, axis=0)) / HD + eps)
+        x1 = x1 * inv
+        x2 = x2 * inv
+        if USE_ROPE:
+            p = tl.load(pos_ptr + t)
+            c1 = tl.load(cos_ptr + p * HD + d).to(tl.float32)
+            s1 = tl.load(sin_ptr + p * HD + d).to(tl.float32)
+            o1 = x1 * c1 - x2 * s1
+            o2 = x2 * c1 + x1 * s1
+        else:
+            o1, o2 = x1, x2
+        tl.store(ko_ptr + (t * NKV + h) * HD + d, o1.to(tl.bfloat16))
+        tl.store(ko_ptr + (t * NKV + h) * HD + HALF + d, o2.to(tl.bfloat16))
+
+
+def qk_norm_rope_f32(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    pos_idx: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    q_scale: float = 3.87,
+    eps: float = 1e-5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused zero-copy strided scaleless QK-Norm (+ q_scale) + optional NeoX RoPE.
+
+    Input:  q (T, NH, HD), k (T, NKV, HD) BF16 (may be non-contiguous slices); pos_idx (T,) int64.
+    Output: q_out (NH, T, HD), k_out (T, NKV, HD) BF16.
+    """
+    T, NH, HD = q.shape
+    NKV = k.shape[1]
+    if q.stride(2) != 1:
+        q = q.contiguous()
+    if k.stride(2) != 1:
+        k = k.contiguous()
+    qo = torch.empty((NH, T, HD), device=q.device, dtype=torch.bfloat16)
+    ko = torch.empty((T, NKV, HD), device=k.device, dtype=torch.bfloat16)
+    use_rope = cos is not None and sin is not None
+    c = cos if use_rope else q
+    s = sin if use_rope else q
+    _qk_norm_rope_f32_kernel[(T * (NH + NKV),)](
+        q, k, c, s, pos_idx if pos_idx.is_contiguous() else pos_idx.contiguous(), qo, ko,
+        T, NH, NKV, q.stride(0), q.stride(1), k.stride(0), k.stride(1), float(q_scale), float(eps),
+        HD=HD, HALF=HD // 2, USE_ROPE=use_rope, num_warps=2,
+    )
+    return qo, ko
+
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BN": bn, "BK": bk}, num_warps=w, num_stages=st)
+        for bn in (32, 64, 128)
+        for bk in (128, 256)
+        for w in (4, 8)
+        for st in (2, 3, 4)
+    ],
     key=["N", "K"])
 @triton.jit
 def _gemm_nvfp4_swiglu_small(
     x_ptr, gw_ptr, gs_ptr, gs2_ptr, uw_ptr, us_ptr, us2_ptr, y_ptr,
     M, N, K, BN: tl.constexpr, BK: tl.constexpr,
 ):
-    rm = tl.arange(0, 16)
+    m0 = tl.program_id(1) * 16
+    rm = m0 + tl.arange(0, 16)
     rn = tl.program_id(0) * BN + tl.arange(0, BN)
     mmask, nmask = rm < M, rn < N
     half_k = K // 2
@@ -764,12 +1616,12 @@ def w4_nvfp4_swiglu(
     x2 = x.contiguous().view(-1, K)
     M = x2.shape[0]
     N = gw.shape[0]
-    if M > 16:
+    if M > 64:
         g = w4_nvfp4(x2, gw, gs, gs2)
         u = w4_nvfp4(x2, uw, us, us2)
         return (torch.nn.functional.silu(g) * u).view(*orig[:-1], N)
     y = torch.empty((M, N), device=x.device, dtype=torch.bfloat16)
-    _gemm_nvfp4_swiglu_small[lambda meta: (triton.cdiv(N, meta["BN"]),)](x2, gw, gs, gs2, uw, us, us2, y, M, N, K)
+    _gemm_nvfp4_swiglu_small[lambda meta: (triton.cdiv(N, meta["BN"]), triton.cdiv(M, 16))](x2, gw, gs, gs2, uw, us, us2, y, M, N, K)
     return y.view(*orig[:-1], N)
 
 

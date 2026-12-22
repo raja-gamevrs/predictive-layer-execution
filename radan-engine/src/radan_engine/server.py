@@ -26,7 +26,19 @@ from radan_engine.config import RadanConfigStore
 from radan_engine.engine import Engine, _choose_kv_mode, _detect_family, _resolve_tokenizer
 from radan_engine.models import ModelEntry, resolve_model_path, scan_models
 from radan_engine.planner import detect_hardware, plan_model_run, recommend_config
-from radan_engine.vram import VRAMGuard, vram_stats
+from radan_engine.vram import LoadCancelledError, VRAMBudgetError, VRAMGuard, release_gpu_objects, vram_stats
+
+_LOAD_STAGE_ORDER: tuple[tuple[str, str], ...] = (
+    ("unload", "Reclaim VRAM"),
+    ("preflight", "Pre-flight"),
+    ("weights", "Load Weights"),
+    ("kv_cache", "KV Cache"),
+    ("drafter", "MTP / Drafter"),
+    ("warmup", "CUDA Graphs"),
+    ("verify", "Ready Check"),
+)
+_LOAD_STAGE_LABELS = dict(_LOAD_STAGE_ORDER)
+_LOAD_STAGE_INDEX = {key: idx for idx, (key, _) in enumerate(_LOAD_STAGE_ORDER)}
 
 
 def detect_lan_ips() -> list[str]:
@@ -228,67 +240,7 @@ def _reset_idle_slot(batched_eng: Any, b: int):
 
 def _release_loaded_objects(*objs: Any):
     """Break all tensor/graph references on loaded engines/decoders and reclaim GPU VRAM."""
-    visited: set[int] = set()
-    queue_objs: list[Any] = [o for o in objs if o is not None]
-    while queue_objs:
-        obj = queue_objs.pop()
-        if obj is None or id(obj) in visited:
-            continue
-        visited.add(id(obj))
-        for attr in (
-            "_qwen4_runner",
-            "_mtp",
-            "_mtp_head",
-            "_assistant",
-            "_dspark",
-            "_dspark_drafter",
-            "dec",
-            "model",
-            "kv_pool",
-            "idx_state",
-            "kv",
-            "mtp",
-            "layers",
-            "_v_graphs",
-            "_s_graphs",
-            "_d_graphs",
-            "_v_bufs",
-            "_s_buf",
-            "_graph",
-        ):
-            try:
-                child = getattr(obj, attr, None)
-            except Exception:
-                child = None
-            if child is not None:
-                if isinstance(child, list):
-                    child.clear()
-                elif isinstance(child, dict):
-                    child.clear()
-                elif not isinstance(child, (int, float, str, bool, bytes)):
-                    queue_objs.append(child)
-        try:
-            d = getattr(obj, "__dict__", None)
-            if isinstance(d, dict):
-                d.clear()
-        except Exception:
-            pass
-    objs = ()
-    gc.collect()
-    gc.collect()
-    if torch is not None and torch.cuda.is_available():
-        try:
-            torch.cuda.synchronize()
-        except Exception:
-            pass
-        try:
-            torch.cuda.empty_cache()
-        except Exception:
-            pass
-        try:
-            torch.cuda.ipc_collect()
-        except Exception:
-            pass
+    release_gpu_objects(*objs)
 
 
 def _collect_eos_ids(tokenizer: Any, model: Any = None) -> set[int]:
@@ -369,6 +321,7 @@ class ServingRuntime:
         self._lock = threading.RLock()
         self.state: str = "idle"  # idle | loading | ready | error
         self.error_msg: str | None = None
+        self.failed_model_id: str | None = None
         self.mode: str = "single"
         self.model_id: str | None = None
         self.model_path: str | None = None
@@ -388,6 +341,13 @@ class ServingRuntime:
         self.prompt_lookup: bool = True
         self.adaptive_k: bool = True
         self.load_elapsed_s: float = 0.0
+
+        self._load_target_model: str | None = None
+        self._load_started_ts: float = 0.0
+        self._load_stage: str = "idle"
+        self._load_percent: int = 0
+        self._load_detail: str = ""
+        self._load_cancel_event = threading.Event()
 
         self._engine: Engine | None = None
         self._batched_eng: Any = None
@@ -442,10 +402,65 @@ class ServingRuntime:
         self._worker_thread = None
         return wt
 
+    def _set_load_progress(self, stage: str, percent: int, detail: str, expected_gen: int | None = None):
+        with self._lock:
+            if expected_gen is not None and expected_gen != self._load_gen:
+                return
+            self._load_stage = stage
+            self._load_percent = max(0, min(100, int(percent)))
+            self._load_detail = str(detail)
+
+    def _build_load_progress_locked(self) -> dict:
+        stage = self._load_stage
+        is_loading = self.state == "loading"
+        is_error = self.state == "error"
+        is_ready = self.state == "ready"
+        active_idx = _LOAD_STAGE_INDEX.get(stage, -1)
+        stages = []
+        for idx, (key, label) in enumerate(_LOAD_STAGE_ORDER):
+            if is_ready or stage == "ready":
+                st = "done"
+            elif is_error or stage == "error":
+                if idx < active_idx:
+                    st = "done"
+                elif idx == max(0, active_idx):
+                    st = "error"
+                else:
+                    st = "pending"
+            elif not is_loading or stage == "idle":
+                st = "pending"
+            else:
+                if idx < active_idx:
+                    st = "done"
+                elif idx == active_idx:
+                    st = "active"
+                else:
+                    st = "pending"
+            stages.append({"key": key, "label": label, "status": st})
+
+        elapsed = (
+            round(max(0.0, time.perf_counter() - self._load_started_ts), 1)
+            if is_loading and self._load_started_ts > 0.0
+            else round(self.load_elapsed_s, 1)
+        )
+        return {
+            "active": is_loading,
+            "target_model": self._load_target_model if is_loading else (self.model_id if is_ready else None),
+            "failed_model": self.failed_model_id if is_error else None,
+            "stage": stage,
+            "stage_label": _LOAD_STAGE_LABELS.get(stage, stage.title() if stage else "Idle"),
+            "percent": 100 if is_ready else self._load_percent,
+            "detail": self._load_detail,
+            "elapsed_s": elapsed,
+            "stages": stages,
+        }
+
     def unload_model(self):
         with self._lock:
+            self._load_cancel_event.set()
             self._load_gen += 1
             wt = self._stop_worker_locked()
+            lt = self._load_thread
             old_eng = self._engine
             old_beng = self._batched_eng
             old_bdec = self._batched_dec
@@ -457,9 +472,15 @@ class ServingRuntime:
             self.model_id = None
             self.model_path = None
             self.family = None
+            self.failed_model_id = None
             self.batch_size = 1
             self.state = "idle"
             self.error_msg = None
+            self._load_target_model = None
+            self._load_started_ts = 0.0
+            self._load_stage = "idle"
+            self._load_percent = 0
+            self._load_detail = ""
             self.live_agg_tps = 0.0
             self.live_stream_tps = 0.0
             self._slot_states = ["idle"]
@@ -468,7 +489,9 @@ class ServingRuntime:
             self._slot_gen_view = [0]
         if wt is not None and wt.is_alive() and wt is not threading.current_thread():
             wt.join(timeout=5.0)
-        _release_loaded_objects(old_eng, old_beng, old_bdec)
+        if lt is not None and lt.is_alive() and lt is not threading.current_thread():
+            lt.join(timeout=6.0)
+        release_gpu_objects(old_eng, old_beng, old_bdec)
         old_eng = None
         old_beng = None
         old_bdec = None
@@ -505,10 +528,12 @@ class ServingRuntime:
         if mode not in ("single", "tri", "boxed"):
             raise ValueError(f"Unknown serving mode {mode!r}; expected 'single', 'tri', or 'boxed'")
 
+        t0 = time.perf_counter()
         with self._lock:
             if _expected_gen is None:
                 self._load_gen += 1
                 my_gen = self._load_gen
+                self._load_cancel_event.clear()
             else:
                 my_gen = _expected_gen
             wt = self._stop_worker_locked()
@@ -518,10 +543,19 @@ class ServingRuntime:
             self._engine = None
             self._batched_eng = None
             self._batched_dec = None
+            self._tokenizer = None
+            self.model_path = None
+            self.family = None
             self.state = "loading"
             self.error_msg = None
+            self.failed_model_id = None
             self.mode = mode
-            self.model_id = model_spec
+            self.model_id = None
+            self._load_target_model = model_spec
+            self._load_started_ts = t0
+            self._load_stage = "unload"
+            self._load_percent = 5
+            self._load_detail = "Releasing previous runtime & reclaiming GPU VRAM..."
             self.draft = draft
             self.weights = weights
             self.k = k
@@ -534,14 +568,26 @@ class ServingRuntime:
 
         if wt is not None and wt.is_alive() and wt is not threading.current_thread():
             wt.join(timeout=5.0)
-        _release_loaded_objects(old_eng, old_beng, old_bdec)
+        release_gpu_objects(old_eng, old_beng, old_bdec)
         old_eng = None
         old_beng = None
         old_bdec = None
 
-        t0 = time.perf_counter()
+        def _is_cancelled() -> bool:
+            return self._load_cancel_event.is_set() or (my_gen != self._load_gen)
+
+        def _progress(stage: str, pct: int, detail: str):
+            self._set_load_progress(stage, pct, detail, expected_gen=my_gen)
+
+        eng = None
+        dec = None
+        batched = None
         try:
+            if _is_cancelled():
+                raise LoadCancelledError("Model load cancelled by user")
+
             if self._backend_factory is not None:
+                _progress("weights", 45, f"Initializing backend for {model_spec}...")
                 res = self._backend_factory(
                     model_spec=model_spec,
                     mode=mode,
@@ -563,8 +609,11 @@ class ServingRuntime:
                     assistant_path=assistant_path,
                     tokenizer_path=tokenizer_path,
                 )
+                if _is_cancelled():
+                    release_gpu_objects(res.get("engine"), res.get("batched_engine"))
+                    raise LoadCancelledError("Model load cancelled by user")
                 with self._lock:
-                    if my_gen != self._load_gen:
+                    if my_gen != self._load_gen or self._load_cancel_event.is_set():
                         _stale_eng = res.get("engine")
                         _stale_beng = res.get("batched_engine")
                     else:
@@ -588,14 +637,74 @@ class ServingRuntime:
                         self._eos_ids = _collect_eos_ids(self._tokenizer, getattr(self._engine, "model", None))
                         self._init_slots_and_worker_locked()
                         self.load_elapsed_s = round(time.perf_counter() - t0, 2)
+                        self._load_target_model = self.model_id
+                        self._load_stage = "ready"
+                        self._load_percent = 100
+                        self._load_detail = f"Ready in {self.load_elapsed_s:.2f}s"
                         self.state = "ready"
                 if _stale_eng is not None or _stale_beng is not None:
-                    _release_loaded_objects(_stale_eng, _stale_beng)
+                    release_gpu_objects(_stale_eng, _stale_beng)
                 return self.status()
 
+            _progress("preflight", 10, f"Scanning checkpoint & verifying live GPU VRAM for {model_spec}...")
             resolved_path, discovered_asst = resolve_model_path(model_spec, self.models_dir)
             asst = assistant_path or discovered_asst
             p = Path(resolved_path)
+
+            # Live pre-flight check against available GPU VRAM & checkpoint completeness
+            try:
+                matched_entry = next(
+                    (m for m in self.list_models(refresh=False) if Path(m["path"]) == p),
+                    None,
+                )
+            except Exception:
+                matched_entry = None
+            if matched_entry is not None:
+                miss = int(matched_entry.get("missing_shards", 0) or 0)
+                if miss > 0:
+                    raise FileNotFoundError(
+                        f"Incomplete checkpoint {matched_entry['id']}: missing {miss} of {matched_entry.get('shards', '?')} shard(s)."
+                    )
+                if torch is not None and torch.cuda.is_available():
+                    vs = vram_stats(0)
+                    hw_live = detect_hardware(0)
+                    pre_plan = plan_model_run(
+                        matched_entry,
+                        {
+                            "mode": mode,
+                            "batch_size": batch_size,
+                            "tri_budget": tri_budget,
+                            "kv_mode": kv_mode,
+                            "max_context": max_context,
+                            "draft": draft,
+                            "weights": weights,
+                            "vram_ceiling_gb": vram_ceiling_gb,
+                        },
+                        hardware=hw_live,
+                    )
+                    mem_est = pre_plan["memory"]
+                    model_need_gb = round(
+                        float(mem_est["weights_vram_gb"])
+                        + float(mem_est["drafter_vram_gb"])
+                        + float(mem_est["kv_vram_gb"])
+                        + float(mem_est["overhead_vram_gb"]),
+                        2,
+                    )
+                    live_free_gb = float(vs["free_gb"])
+                    other_gb = float(vs.get("external_vram_gb", 0.0))
+                    if live_free_gb > 0.0 and model_need_gb > live_free_gb + 0.5:
+                        hint = (
+                            f" Another GPU app/desktop is currently holding {other_gb:.1f} GiB VRAM — close or unload it (e.g. ComfyUI) to reclaim space."
+                            if other_gb >= 1.5
+                            else ""
+                        )
+                        raise VRAMBudgetError(
+                            f"Pre-flight check failed before loading {matched_entry['id']}: needs ~{model_need_gb:.1f} GiB VRAM, "
+                            f"but only {live_free_gb:.2f} GiB is free on {hw_live.get('gpu_name', 'GPU')}.{hint}"
+                        )
+
+            if _is_cancelled():
+                raise LoadCancelledError("Model load cancelled by user")
 
             if mode == "single":
                 eng = Engine.load(
@@ -614,10 +723,12 @@ class ServingRuntime:
                     prefix_cache=bool(prefix_cache),
                     prompt_lookup=bool(prompt_lookup),
                     adaptive_k=bool(adaptive_k),
+                    progress_cb=_progress,
+                    cancel_check=_is_cancelled,
                 )
                 stale = False
                 with self._lock:
-                    if my_gen != self._load_gen:
+                    if my_gen != self._load_gen or self._load_cancel_event.is_set():
                         stale = True
                     else:
                         self._engine = eng
@@ -641,9 +752,14 @@ class ServingRuntime:
                         self.batch_size = 1
                         self._init_slots_and_worker_locked()
                         self.load_elapsed_s = round(time.perf_counter() - t0, 2)
+                        self._load_target_model = self.model_id
+                        self._load_stage = "ready"
+                        self._load_percent = 100
+                        self._load_detail = f"Ready in {self.load_elapsed_s:.2f}s"
                         self.state = "ready"
                 if stale:
-                    _release_loaded_objects(eng)
+                    release_gpu_objects(eng)
+                    raise LoadCancelledError("Model load cancelled by user")
                 return self.status()
 
             # Batched modes: TriKV / BoxedKV (Qwen4-35B-A3B)
@@ -668,6 +784,8 @@ class ServingRuntime:
                         vram_guard=guard,
                         load_mtp=False,
                         dense_quant=dense_q,
+                        progress_cb=_progress,
+                        cancel_check=_is_cancelled,
                     )
                 else:
                     dec = Qwen4MoeDecoder.from_nvfp4(
@@ -678,14 +796,19 @@ class ServingRuntime:
                         vram_guard=guard,
                         load_mtp=False,
                         dense_quant=dense_q,
+                        progress_cb=_progress,
+                        cancel_check=_is_cancelled,
                     )
 
+                if _is_cancelled():
+                    raise LoadCancelledError("Model load cancelled by user")
                 fallback_tok = Path(r"G:\models\RadixArk\Qwen4-35B-A3B-NVFP4\tokenizer-compat")
                 tok_dir = p / "tokenizer-compat"
                 tok = _resolve_tokenizer(tok_dir if tok_dir.is_dir() else resolved_path, tokenizer_path)
                 if tok is None and tokenizer_path is None and fallback_tok.is_dir():
                     tok = _resolve_tokenizer(fallback_tok, None)
 
+                _progress("warmup", 86, f"Initializing batched {mode} KV scheduler (B={batch_size})...")
                 if mode == "tri":
                     from radan_engine.tri_kv import Qwen4BatchedTriEngine, TriCalibrationStats
 
@@ -712,9 +835,10 @@ class ServingRuntime:
                         kv_mode=eff_kv,
                     )
 
+            _progress("verify", 98, "Verifying batched scheduler & VRAM headroom...")
             stale = False
             with self._lock:
-                if my_gen != self._load_gen:
+                if my_gen != self._load_gen or self._load_cancel_event.is_set():
                     stale = True
                 else:
                     self._batched_dec = dec
@@ -731,28 +855,71 @@ class ServingRuntime:
                     self.batch_size = int(batch_size)
                     self._init_slots_and_worker_locked()
                     self.load_elapsed_s = round(time.perf_counter() - t0, 2)
+                    self._load_target_model = self.model_id
+                    self._load_stage = "ready"
+                    self._load_percent = 100
+                    self._load_detail = f"Ready in {self.load_elapsed_s:.2f}s"
                     self.state = "ready"
             if stale:
-                _release_loaded_objects(batched, dec)
+                release_gpu_objects(batched, dec)
+                raise LoadCancelledError("Model load cancelled by user")
+            return self.status()
+
+        except LoadCancelledError:
+            release_gpu_objects(eng, batched, dec)
+            eng = None
+            batched = None
+            dec = None
+            with self._lock:
+                if my_gen == self._load_gen or self._load_cancel_event.is_set():
+                    self.state = "idle"
+                    self.model_id = None
+                    self.model_path = None
+                    self.family = None
+                    self.failed_model_id = None
+                    self.error_msg = None
+                    self._load_target_model = None
+                    self._load_started_ts = 0.0
+                    self._load_stage = "idle"
+                    self._load_percent = 0
+                    self._load_detail = "Load cancelled and VRAM reclaimed."
+            if _expected_gen is None:
+                raise
             return self.status()
 
         except Exception as exc:
+            release_gpu_objects(eng, batched, dec)
+            eng = None
+            batched = None
+            dec = None
             with self._lock:
                 if my_gen == self._load_gen:
                     self.state = "error"
+                    self.model_id = None
+                    self.model_path = None
+                    self.family = None
+                    self.failed_model_id = model_spec
                     self.error_msg = str(exc)
+                    self._load_stage = "error"
+                    self._load_detail = str(exc)
             raise
 
     def load_model_async(self, **kwargs) -> bool:
         with self._lock:
             if self.state == "loading":
                 return False
+            self._load_cancel_event.clear()
             self._load_gen += 1
             my_gen = self._load_gen
             self.state = "loading"
             self.error_msg = None
-            if "model_spec" in kwargs:
-                self.model_id = str(kwargs["model_spec"])
+            self.failed_model_id = None
+            self.model_id = None
+            self._load_target_model = str(kwargs.get("model_spec") or "")
+            self._load_started_ts = time.perf_counter()
+            self._load_stage = "unload"
+            self._load_percent = 5
+            self._load_detail = "Starting background model load..."
             if "mode" in kwargs:
                 self.mode = str(kwargs["mode"])
 
@@ -946,7 +1113,15 @@ class ServingRuntime:
 
     def status(self) -> dict:
         gpu_name = "CPU / Mock"
-        vram = {"used_gb": 0.0, "total_gb": 0.0, "free_gb": 0.0, "ceiling_gb": self.vram_ceiling_gb, "headroom_gb": self.vram_ceiling_gb}
+        vram = {
+            "used_gb": 0.0,
+            "total_gb": 0.0,
+            "free_gb": 0.0,
+            "ceiling_gb": self.vram_ceiling_gb,
+            "headroom_gb": self.vram_ceiling_gb,
+            "other_gb": 0.0,
+            "radan_gb": 0.0,
+        }
         if torch.cuda.is_available():
             try:
                 gpu_name = torch.cuda.get_device_name(0)
@@ -958,6 +1133,8 @@ class ServingRuntime:
                     "free_gb": round(vs["free_gb"], 2),
                     "ceiling_gb": round(self.vram_ceiling_gb, 2),
                     "headroom_gb": round(max(0.0, eff_ceil - vs["used_gb"]), 2),
+                    "other_gb": round(vs.get("external_vram_gb", 0.0), 2),
+                    "radan_gb": round(vs.get("torch_reserved_gb", 0.0), 2),
                 }
             except Exception:
                 pass
@@ -977,6 +1154,7 @@ class ServingRuntime:
             return {
                 "state": self.state,
                 "error": self.error_msg,
+                "failed_model_id": self.failed_model_id,
                 "mode": self.mode,
                 "model_id": self.model_id,
                 "model_path": self.model_path,
@@ -997,6 +1175,7 @@ class ServingRuntime:
                     "adaptive_k": self.adaptive_k,
                 },
                 "load_elapsed_s": self.load_elapsed_s,
+                "load_progress": self._build_load_progress_locked(),
                 "gpu_name": gpu_name,
                 "vram": vram,
                 "queue_depth": self._pending.qsize(),
@@ -1774,6 +1953,10 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
             return
 
         # SSE streaming
+        try:
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
         self.send_response(200)
         self._send_cors_headers()
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1805,7 +1988,12 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
                 })
 
             while True:
-                kind, val = req.token_queue.get()
+                try:
+                    kind, val = req.token_queue.get(timeout=2.0)
+                except queue.Empty:
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    continue
                 if kind == "delta":
                     if not val:
                         continue
@@ -1989,6 +2177,10 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, resp)
             return
 
+        try:
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
         self.send_response(200)
         self._send_cors_headers()
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -2019,7 +2211,12 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
             _emit_ev("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
 
             while True:
-                kind, val = req.token_queue.get()
+                try:
+                    kind, val = req.token_queue.get(timeout=2.0)
+                except queue.Empty:
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    continue
                 if kind == "delta":
                     if not val:
                         continue
@@ -2050,6 +2247,14 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
 class RadanHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        import sys
+
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError)):
+            return
+        super().handle_error(request, client_address)
 
     def __init__(self, server_address: tuple[str, int], runtime: ServingRuntime):
         self.runtime = runtime
