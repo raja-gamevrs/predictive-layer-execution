@@ -2979,7 +2979,7 @@ class Qwen4MTPSpecRunner:
         """Drop any cached prefix KV/recurrent/indexer snapshots."""
         self._prefix_ckpts.clear()
 
-    def _ensure_step_buf(self) -> dict:
+    def _ensure_step_buf(self, keep_logits: bool = False) -> dict:
         if self._s_buf is None:
             dec = self.dec
             self._s_buf = {
@@ -2990,6 +2990,9 @@ class Qwen4MTPSpecRunner:
                 "tail_slot": torch.zeros((1,), dtype=torch.long, device=dec.dev),
                 "greedy": torch.zeros((1,), dtype=torch.long, device=dec.dev),
             }
+        if keep_logits and "logits" not in self._s_buf:
+            dec = self.dec
+            self._s_buf["logits"] = torch.zeros((1, dec.vocab), dtype=dec.dtype, device=dec.dev)
         return self._s_buf
 
     def _evict_stale_sparse_graphs(self, cap: int) -> None:
@@ -3005,9 +3008,9 @@ class Qwen4MTPSpecRunner:
         if evicted and self.dec.dev.type == "cuda":
             torch.cuda.empty_cache()
 
-    def _get_step_graph(self, commit_grp: bool, is_sparse: bool, cap: int):
-        key = (commit_grp, is_sparse, cap if is_sparse else 0)
-        sb = self._ensure_step_buf()
+    def _get_step_graph(self, commit_grp: bool, is_sparse: bool, cap: int, keep_logits: bool = False):
+        key = (commit_grp, is_sparse, cap if is_sparse else 0, bool(keep_logits))
+        sb = self._ensure_step_buf(keep_logits=keep_logits)
         if key not in self._s_graphs:
             dec = self.dec
             if is_sparse:
@@ -3025,6 +3028,8 @@ class Qwen4MTPSpecRunner:
                         sb["emb"], sb["ple_emb"], sb["pos"], sb["g_idx"], sb["tail_slot"],
                         cap, commit_grp, is_sparse,
                     )
+                    if keep_logits:
+                        sb["logits"].copy_(lg[-1:])
                     sb["greedy"].copy_(dec.greedy(lg[-1:]))
             torch.cuda.current_stream().wait_stream(warm)
             dec.restore(snap)
@@ -3035,6 +3040,8 @@ class Qwen4MTPSpecRunner:
                     sb["emb"], sb["ple_emb"], sb["pos"], sb["g_idx"], sb["tail_slot"],
                     cap, commit_grp, is_sparse,
                 )
+                if keep_logits:
+                    sb["logits"].copy_(lg[-1:])
                 sb["greedy"].copy_(dec.greedy(lg[-1:]))
             if self._v_pool is None:
                 self._v_pool = g.pool()
@@ -3294,12 +3301,14 @@ class Qwen4MTPSpecRunner:
         prompt_lookup: bool = False,
         on_tokens=None,
         stop_event=None,
+        sampling=None,
     ) -> dict:
-        """Exact greedy generation with optional Prefix KV Cache, Prompt N-Gram Lookup, and MTP speculation."""
+        """Exact greedy (or sampled/penalized) generation with Prefix KV Cache, Lookup, and MTP."""
         import time
 
+        use_sample = sampling is not None and not sampling.is_greedy_unpenalized
         P = prompt.shape[0]
-        prompt_tokens = prompt.tolist() if (prompt_lookup or prefix_cache) else None
+        prompt_tokens = prompt.tolist() if (prompt_lookup or prefix_cache or use_sample) else None
         t0 = time.perf_counter()
         if prefix_cache:
             first_id, last_hc, prefix_hit_tokens = self.prefill_with_cache(prompt, chunk=chunk, prefix_cache=True)
@@ -3307,6 +3316,15 @@ class Qwen4MTPSpecRunner:
             self._prefix_ckpts.clear()
             first_id, last_hc = self.prefill_long(prompt, chunk=chunk, start=0)
             prefix_hit_tokens = 0
+        seen = None
+        rng = None
+        if use_sample:
+            from radan_engine.stability import init_seen_counts
+            seen = init_seen_counts(prompt_tokens if prompt_tokens is not None else prompt)
+            rng = sampling.make_generator(self.dec.dev)
+            if self._last_prefill_logits is not None:
+                first_id = sampling.sample_token(self._last_prefill_logits, seen, rng)
+            seen[first_id] = seen.get(first_id, 0) + 1
         torch.cuda.synchronize()
         prefill_s = time.perf_counter() - t0
         return self.generate_from_prefill(
@@ -3314,17 +3332,20 @@ class Qwen4MTPSpecRunner:
             last_hc,
             P,
             max_new_tokens=max_new_tokens,
-            k=k,
-            adaptive=adaptive,
+            k=(0 if use_sample else k),
+            adaptive=(False if use_sample else adaptive),
             stop_tokens=stop_tokens,
             use_cuda_graph=use_cuda_graph,
             prefill_s=prefill_s,
             prefix_cache=prefix_cache,
-            prompt_lookup=prompt_lookup,
+            prompt_lookup=(False if use_sample else prompt_lookup),
             prompt_tokens=prompt_tokens,
             prefix_hit_tokens=prefix_hit_tokens,
             on_tokens=on_tokens,
             stop_event=stop_event,
+            sampling=(sampling if use_sample else None),
+            _seen=seen,
+            _rng=rng,
         )
 
     def generate_from_prefill(
@@ -3344,12 +3365,27 @@ class Qwen4MTPSpecRunner:
         prefix_hit_tokens: int = 0,
         on_tokens=None,
         stop_event=None,
+        sampling=None,
+        _seen: dict[int, int] | None = None,
+        _rng=None,
     ) -> dict:
-        """Exact greedy generation starting directly from a completed prefill."""
+        """Exact greedy (or sampled/penalized) generation starting directly from a completed prefill."""
         import time
 
         dec, mtp = self.dec, self.mtp
         P = prompt_len
+        use_sample = sampling is not None and not sampling.is_greedy_unpenalized
+        seen = _seen
+        rng = _rng
+        if use_sample and seen is None:
+            from radan_engine.stability import init_seen_counts
+            seen = init_seen_counts(prompt_tokens or [])
+            seen[first_id] = seen.get(first_id, 0) + 1
+            rng = sampling.make_generator(dec.dev)
+        if use_sample:
+            k = 0
+            adaptive = False
+            prompt_lookup = False
 
         if max_new_tokens <= 1:
             if on_tokens is not None and max_new_tokens == 1:
@@ -3463,7 +3499,7 @@ class Qwen4MTPSpecRunner:
                         dec.idx_state.max_groups,
                         triton.next_power_of_2(max(dec.idx_budget // dec.idx_cr, p // dec.idx_cr + 64)),
                     ) if is_sparse else (dec.idx_budget // dec.idx_cr)
-                    sb = self._ensure_step_buf()
+                    sb = self._ensure_step_buf(keep_logits=use_sample)
                     cur_cpu_buf[0] = cur_tok
                     sb["emb"].copy_(dec.embed_cpu[cur_cpu_buf].to(dec.dev, non_blocking=True))
                     if dec.ple_layers:
@@ -3471,7 +3507,7 @@ class Qwen4MTPSpecRunner:
                     sb["pos"].fill_(p)
                     sb["g_idx"].fill_(p // dec.idx_cr)
                     sb["tail_slot"].fill_(p % dec.idx_cr)
-                    sg, _ = self._get_step_graph(commit_grp, is_sparse, cap)
+                    sg, _ = self._get_step_graph(commit_grp, is_sparse, cap, keep_logits=use_sample)
                     if sg is not None:
                         sg.replay()
                     else:
@@ -3479,9 +3515,15 @@ class Qwen4MTPSpecRunner:
                             sb["emb"], sb["ple_emb"], sb["pos"], sb["g_idx"], sb["tail_slot"],
                             cap, commit_grp, is_sparse,
                         )
+                        if use_sample:
+                            sb["logits"].copy_(lg[-1:])
                         sb["greedy"].copy_(dec.greedy(lg[-1:]))
                     dec.idx_state.cur_len = p + 1
-                    nxt = int(sb["greedy"].item())
+                    if use_sample:
+                        nxt = sampling.sample_token(sb["logits"], seen, rng)
+                        seen[nxt] = seen.get(nxt, 0) + 1
+                    else:
+                        nxt = int(sb["greedy"].item())
                     prev_h_buf[:1].copy_(dec._v_hc_out[:1])
                     prev_h = prev_h_buf[:1]
                 else:
@@ -3497,7 +3539,11 @@ class Qwen4MTPSpecRunner:
                     pos = torch.tensor([p], device=dec.dev, dtype=torch.long)
                     tok_t = torch.tensor([cur_tok], device=dec.dev, dtype=torch.long)
                     lg = dec.forward(tok_t, pos, self._mask(pos), return_logits=True)
-                    nxt = int(dec.greedy(lg[-1:]))
+                    if use_sample:
+                        nxt = sampling.sample_token(lg[-1:], seen, rng)
+                        seen[nxt] = seen.get(nxt, 0) + 1
+                    else:
+                        nxt = int(dec.greedy(lg[-1:]))
                     prev_h_buf[:1].copy_(dec.last_hc_hidden[-1:])
                     prev_h = prev_h_buf[:1]
                 out_tokens.append(nxt)

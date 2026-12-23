@@ -697,12 +697,9 @@ class Engine:
         """Encode OpenAI-style chat messages using the tokenizer template or a clean fallback."""
         if self.tokenizer is None:
             raise ValueError("no tokenizer loaded; pass token IDs or tokenizer_path=... to Engine.load")
-        norm_msgs = []
-        for m in messages:
-            c = m.get("content", "")
-            if isinstance(c, list):
-                c = "".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type", "text") == "text")
-            norm_msgs.append({"role": m.get("role", "user"), "content": str(c)})
+        from radan_engine.stability import sanitize_messages_for_prompt
+
+        norm_msgs = sanitize_messages_for_prompt(messages, strip_prior_thinking=True)
         tmpl = getattr(self.tokenizer, "chat_template", None)
         if tmpl:
             if reasoning_effort is not None:
@@ -762,6 +759,8 @@ class Engine:
     def _fit(self, need: int):
         d = self.dec
         if need > d.max_len:
+            if not hasattr(d, "set_max_len"):
+                return
             kv_mode = getattr(d, "kv_mode", None) or self.kv_mode
             if self.family == "inkling2":
                 cur_b = estimate_kv_bytes(d.n_full_eff, d.n_kv_heads, d.hd, d.max_len, kv_mode)
@@ -821,15 +820,26 @@ class Engine:
         stop_at_eos: bool = True,
         on_tokens=None,
         stop_event=None,
+        sampling=None,
     ) -> Generation:
         """prompt: text, OpenAI messages list[dict], or token ids. draft: None uses configured default."""
         ids = self.encode(prompt, chat)
         P, n = ids.shape[0], max_new_tokens
-        use = self.draft if draft is None else ("adaptive" if draft == "auto" and self.draft != "none" else draft)
+        use_sample = sampling is not None and not sampling.is_greedy_unpenalized
+        use = "none" if use_sample else (
+            self.draft if draft is None else ("adaptive" if draft == "auto" and self.draft != "none" else draft)
+        )
         if use == "auto":
             use = self.draft
         if use == "int4" and P + n > 8192:
             use = "none"
+        if not hasattr(self.dec, "set_max_len"):
+            pad = 16 if self.family == "muse_glimmer" else 8
+            max_l = int(self.dec.max_len)
+            if max_l > P + pad:
+                n = max(1, min(n, max_l - P - pad))
+            else:
+                n = max(1, max_l - P)
         self._fit(P + n + 64 + 8 * (max(1, self.k) + 1))
 
         sparse_win = (2048 if P + n >= 16384 else 0) if self.draft_window is None else self.draft_window
@@ -843,34 +853,45 @@ class Engine:
         lookup_accepted = 0
         if self.family == "muse_glimmer":
             t_p0 = time.perf_counter()
-            if use in ("dflash2", "adaptive") and self._dflash2_runner is not None:
+            t_first: list[float] = []
+
+            def _on_mg_tok(tk: int) -> None:
+                if not t_first:
+                    t_first.append(time.perf_counter())
+                if on_tokens is not None:
+                    on_tokens([tk])
+
+            if not use_sample and use in ("dflash2", "adaptive") and self._dflash2_runner is not None:
                 self._dflash2_runner.use_cuda_graphs = self.cuda_graphs
                 self._dflash2_runner.prompt_lookup = self.prompt_lookup
                 toks, st = self._dflash2_runner.generate(
                     ids, max_new_tokens=n,
-                    on_token=((lambda tk: on_tokens([tk])) if on_tokens is not None else None),
+                    on_token=_on_mg_tok,
+                    stop_tokens=eos_set or None,
+                    stop_event=stop_event,
                 )
-                streamed_live = on_tokens is not None
-                total_s = time.perf_counter() - t_p0
-                prefill_s = 0.0
-                ms = total_s * 1000.0
-                made = max(0, len(toks) - 1)
-                tps = (1000.0 * made / ms) if ms > 0 else float("nan")
                 acc = float(st["accept_rate"])
                 lookup_accepted = int(st.get("lookup_hits", 0))
             else:
                 use = "none"
                 toks = self.dec.generate(
                     ids, max_new_tokens=n, use_cuda_graphs=self.cuda_graphs,
-                    on_token=((lambda tk: on_tokens([tk])) if on_tokens is not None else None),
+                    on_token=_on_mg_tok,
+                    stop_tokens=eos_set or None,
+                    stop_event=stop_event,
+                    sampling=sampling if use_sample else None,
                 )
-                streamed_live = on_tokens is not None
-                total_s = time.perf_counter() - t_p0
-                prefill_s = 0.0
-                ms = total_s * 1000.0
-                made = max(0, len(toks) - 1)
-                tps = (1000.0 * made / ms) if ms > 0 else float("nan")
                 acc = None
+            streamed_live = on_tokens is not None
+            t_end = time.perf_counter()
+            if t_first:
+                prefill_s = t_first[0] - t_p0
+                ms = (t_end - t_first[0]) * 1000.0
+            else:
+                prefill_s = t_end - t_p0
+                ms = 0.0
+            made = max(0, len(toks) - 1)
+            tps = (1000.0 * made / ms) if (ms > 0 and made > 0) else float("nan")
         elif self.family == "mistral5":
             t_p0 = time.perf_counter()
             t_first: list[float] = []
@@ -881,7 +902,7 @@ class Engine:
                 if on_tokens is not None:
                     on_tokens([tk])
 
-            if use in ("mtp", "adaptive") and self._mistral5_mtp is not None:
+            if not use_sample and use in ("mtp", "adaptive") and self._mistral5_mtp is not None:
                 toks, st = self._mistral5_mtp.generate(
                     ids, max_new_tokens=n,
                     use_cuda_graphs=self.cuda_graphs,
@@ -902,6 +923,7 @@ class Engine:
                     stop_tokens=eos_set or None,
                     stop_event=stop_event,
                     on_token=_on_tok,
+                    sampling=sampling if use_sample else None,
                 )
                 acc = None
                 t_end = time.perf_counter()
@@ -934,7 +956,7 @@ class Engine:
             from radan_engine.qwen4_decode import Qwen4MTPSpecRunner
 
             mtp_active = self._mtp if use in ("adaptive", "mtp") else None
-            eff_k = (0 if use == "none" else (self.k if self.k is not None else 3))
+            eff_k = (0 if (use == "none" or use_sample) else (self.k if self.k is not None else 3))
             k_cap = max(3 if self.prompt_lookup else 1, eff_k)
             runner = getattr(self, "_qwen4_runner", None)
             if runner is None or runner.mtp is not mtp_active or runner.k_max < k_cap:
@@ -944,12 +966,13 @@ class Engine:
                 self._mtp.ensure_len()
             res = runner.generate(
                 ids, max_new_tokens=n, k=eff_k,
-                adaptive=(use == "adaptive" and self.adaptive_k),
+                adaptive=(False if use_sample else (use == "adaptive" and self.adaptive_k)),
                 chunk=min(chunk, 512), stop_tokens=eos_set or None,
                 use_cuda_graph=self.cuda_graphs,
                 prefix_cache=self.prefix_cache,
-                prompt_lookup=self.prompt_lookup,
+                prompt_lookup=(False if use_sample else self.prompt_lookup),
                 on_tokens=on_tokens, stop_event=stop_event,
+                sampling=(sampling if use_sample else None),
             )
             streamed_live = on_tokens is not None
             toks = res["tokens"]
@@ -990,7 +1013,10 @@ class Engine:
             tps = 1000.0 * made / ms if ms > 0 else float("nan")
         else:
             use = "none"
-            toks, ms, made, acc, prefill_s = self._gen_plain(ids, n, chunk, on_tokens=on_tokens, stop_event=stop_event, eos_set=eos_set)
+            toks, ms, made, acc, prefill_s = self._gen_plain(
+                ids, n, chunk, on_tokens=on_tokens, stop_event=stop_event, eos_set=eos_set,
+                sampling=(sampling if use_sample else None),
+            )
             streamed_live = on_tokens is not None
             tps = 1000.0 * made / ms if ms > 0 else float("nan")
 
@@ -1051,10 +1077,21 @@ class Engine:
         torch.cuda.synchronize()
         return r, a.elapsed_time(b)
 
-    def _gen_plain(self, ids, n, chunk, on_tokens=None, stop_event=None, eos_set: set[int] | None = None):
+    def _gen_plain(self, ids, n, chunk, on_tokens=None, stop_event=None, eos_set: set[int] | None = None, sampling=None):
         d = self.dec
+        use_sample = sampling is not None and not sampling.is_greedy_unpenalized
         t0 = time.perf_counter()
-        first = self._prefill_first(ids, chunk)
+        if use_sample:
+            from radan_engine.stability import init_seen_counts
+            lg0 = d.prefill_chunked(ids, chunk=(min(chunk, 1024) if self.family == "gemma" else chunk))
+            seen = init_seen_counts(ids)
+            rng = sampling.make_generator(d.dev)
+            first = sampling.sample_token(lg0[-1:], seen, rng)
+            seen[first] = seen.get(first, 0) + 1
+        else:
+            seen = None
+            rng = None
+            first = self._prefill_first(ids, chunk)
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         prefill_s = time.perf_counter() - t0
@@ -1062,7 +1099,7 @@ class Engine:
             if on_tokens is not None and n == 1:
                 on_tokens([first])
             return ([first] if n == 1 else []), 0.0, 0, None, prefill_s
-        if not self.cuda_graphs and self.family != "inkling2" and hasattr(d, "forward"):
+        if (use_sample or not self.cuda_graphs) and self.family != "inkling2" and hasattr(d, "forward"):
             if on_tokens is not None:
                 on_tokens([first])
             if (eos_set and first in eos_set) or (stop_event is not None and stop_event.is_set()):
@@ -1082,7 +1119,11 @@ class Engine:
                 pos_buf.fill_(pos_val)
                 mask[..., pos_val] = 0.0
                 lg = d.forward(tok_buf, pos_buf, mask)
-                cur = int(d.greedy(lg).view(-1)[0].item()) if hasattr(d, "greedy") else int(lg[-1].argmax().item())
+                if use_sample:
+                    cur = sampling.sample_token(lg[-1:], seen, rng)
+                    seen[cur] = seen.get(cur, 0) + 1
+                else:
+                    cur = int(d.greedy(lg).view(-1)[0].item()) if hasattr(d, "greedy") else int(lg[-1].argmax().item())
                 toks.append(cur)
                 pos_val += 1
                 if on_tokens is not None:

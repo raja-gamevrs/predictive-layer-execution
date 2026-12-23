@@ -240,6 +240,9 @@ export interface ChatTelemetry {
   prefix_hit_tokens?: number;
   lookup_drafted?: number;
   lookup_accepted?: number;
+  recovery_action?: string | null;
+  context_trimmed_turns?: number;
+  finish_reason?: string;
   prompt_tokens?: number;
   completion_tokens?: number;
   mode?: string;

@@ -6,6 +6,8 @@ import {
   Copy,
   Cpu,
   Eye,
+  RotateCcw,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Zap,
@@ -38,6 +40,11 @@ import { LoadProgressCard } from "../components/LoadProgressCard";
 
 export interface ChatSettings {
   temperature: string;
+  topP: string;
+  repetitionPenalty: string;
+  presencePenalty: string;
+  maxThinkingTokens: string;
+  loopGuard: boolean;
   maxTokensPreset: MaxTokensPreset;
   reasoningEffort: "low" | "medium" | "high" | "off";
   systemPrompt: string;
@@ -84,6 +91,20 @@ function TelemetryInline({ t, streaming }: { t?: ChatTelemetry; streaming?: bool
       ) : null}
       {(t?.lookup_accepted ?? 0) > 0 ? (
         <Badge variant="info" label={`Lookup +${t?.lookup_accepted}`} />
+      ) : null}
+      {t?.recovery_action ? (
+        <Badge
+          variant={t.recovery_action.includes("abort") ? "orange" : "info"}
+          label={
+            t.recovery_action === "closed_thinking_loop" || t.recovery_action === "thinking_budget_closed"
+              ? "Thinking closed"
+              : t.recovery_action === "context_trimmed"
+              ? `Context trimmed${t.context_trimmed_turns ? ` (-${t.context_trimmed_turns})` : ""}`
+              : t.recovery_action === "gibberish_aborted"
+              ? "Gibberish stopped"
+              : "Loop stopped"
+          }
+        />
       ) : null}
       {dec !== undefined ? <Badge variant="neutral" label={`Decode ${dec.toFixed(2)}s`} /> : null}
       {t?.mode ? (
@@ -273,7 +294,7 @@ export function ChatView({
     abortRef.current = null;
   };
 
-  const sendPrompt = async (promptText: string) => {
+  const sendPrompt = async (promptText: string, baseMessages?: ChatMessageItem[]) => {
     const clean = promptText.trim();
     if (!clean || isStreaming) return;
     if (!isReady) {
@@ -311,7 +332,7 @@ export function ChatView({
       createdAt: nowTime,
     };
 
-    const historyMessages = [...thread.messages, userMsg];
+    const historyMessages = baseMessages ? [...baseMessages, userMsg] : [...thread.messages, userMsg];
     onUpdateMessages([...historyMessages, placeholderAsst]);
     setInput("");
     setIsStreaming(true);
@@ -330,6 +351,10 @@ export function ChatView({
     }
 
     const temp = Math.max(0, Number.parseFloat(settings.temperature) || 0);
+    const topP = Math.min(1, Math.max(0, Number.parseFloat(settings.topP) || 1));
+    const repPen = Math.max(0.5, Number.parseFloat(settings.repetitionPenalty) || 1.0);
+    const presPen = Number.parseFloat(settings.presencePenalty) || 0.0;
+    const maxThink = Math.max(0, Number.parseInt(settings.maxThinkingTokens, 10) || 0);
     let latestContent = "";
     let latestTelemetry: ChatTelemetry = { ...placeholderAsst.telemetry };
     let streamDone = false;
@@ -341,6 +366,11 @@ export function ChatView({
           model: status?.model_id || "default",
           messages: apiMsgs,
           temperature: temp,
+          top_p: topP,
+          repetition_penalty: repPen,
+          presence_penalty: presPen,
+          max_thinking_tokens: maxThink,
+          loop_guard: settings.loopGuard,
           max_tokens: resolvedMaxTokens,
           reasoning_effort: settings.reasoningEffort,
           stream: true,
@@ -416,12 +446,60 @@ export function ChatView({
   const drawerContent = showDrawer ? (
     <ChatComposerDrawer>
       <VStack gap={3} style={{ padding: "6px 2px" }}>
-        <TextInput
-          label="Temperature"
-          value={settings.temperature}
-          onChange={(val) => onChangeSettings({ ...settings, temperature: val })}
-          placeholder="0.0"
-        />
+        <HStack gap={2} style={{ flexWrap: "wrap" }}>
+          <div style={{ flex: "1 1 90px", minWidth: 90 }}>
+            <TextInput
+              label="Temperature"
+              value={settings.temperature}
+              onChange={(val) => onChangeSettings({ ...settings, temperature: val })}
+              placeholder="0.0"
+            />
+          </div>
+          <div style={{ flex: "1 1 80px", minWidth: 80 }}>
+            <TextInput
+              label="Top-P"
+              value={settings.topP}
+              onChange={(val) => onChangeSettings({ ...settings, topP: val })}
+              placeholder="0.95"
+            />
+          </div>
+          <div style={{ flex: "1 1 95px", minWidth: 95 }}>
+            <TextInput
+              label="Rep. Penalty"
+              value={settings.repetitionPenalty}
+              onChange={(val) => onChangeSettings({ ...settings, repetitionPenalty: val })}
+              placeholder="1.0"
+            />
+          </div>
+          <div style={{ flex: "1 1 95px", minWidth: 95 }}>
+            <TextInput
+              label="Presence Pen."
+              value={settings.presencePenalty}
+              onChange={(val) => onChangeSettings({ ...settings, presencePenalty: val })}
+              placeholder="0.0"
+            />
+          </div>
+          <div style={{ flex: "1 1 115px", minWidth: 115 }}>
+            <TextInput
+              label="Think Cap (toks)"
+              value={settings.maxThinkingTokens}
+              onChange={(val) => onChangeSettings({ ...settings, maxThinkingTokens: val })}
+              placeholder="0 (off)"
+            />
+          </div>
+        </HStack>
+        <HStack gap={2} align="center" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+          <Text type="supporting" color="secondary">
+            Loop &amp; gibberish watchdog auto-closes stuck thinking and stops repetition loops.
+          </Text>
+          <Button
+            label={settings.loopGuard ? "Loop Guard: ON" : "Loop Guard: OFF"}
+            size="sm"
+            variant={settings.loopGuard ? "primary" : "secondary"}
+            icon={<ShieldCheck size={14} />}
+            onClick={() => onChangeSettings({ ...settings, loopGuard: !settings.loopGuard })}
+          />
+        </HStack>
         <TextArea
           label="System Prompt"
           value={settings.systemPrompt}
@@ -653,6 +731,21 @@ export function ChatView({
                           <div className="radan-telemetry-inline">
                             <TelemetryInline t={asstMsg.telemetry} streaming={asstMsg.streaming} />
                             <div className="radan-asst-actions">
+                              {!asstMsg.streaming && asstMsg.id === lastMsg?.id && !isStreaming ? (
+                                <Button
+                                  label="Retry"
+                                  size="sm"
+                                  variant="ghost"
+                                  icon={<RotateCcw size={13} />}
+                                  onClick={() => {
+                                    const idx = thread.messages.findIndex((m) => m.id === asstMsg.id);
+                                    if (idx <= 0) return;
+                                    const prevUser = thread.messages[idx - 1];
+                                    if (prevUser?.role !== "user") return;
+                                    void sendPrompt(prevUser.content, thread.messages.slice(0, idx - 1));
+                                  }}
+                                />
+                              ) : null}
                               <Button
                                 label="Copy"
                                 size="sm"

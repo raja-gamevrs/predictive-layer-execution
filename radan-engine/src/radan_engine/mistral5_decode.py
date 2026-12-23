@@ -794,6 +794,7 @@ class Mistral5Decoder:
             self._pos_buf = torch.zeros(4, device=self.dev, dtype=torch.long)
             self._out_tok_buf = torch.zeros(4, device=self.dev, dtype=torch.long)
             self._out_h_buf = torch.empty((4, self.d), device=self.dev, dtype=torch.bfloat16)
+            self._out_logits_buf = torch.empty((1, self.vocab), device=self.dev, dtype=torch.bfloat16)
             self._gdp_hist = torch.empty((self.n_gdp, 4, self.gdp_heads, self.gdp_v, self.gdp_k), device=self.dev, dtype=torch.float32)
             self._conv_hist = torch.empty((self.n_gdp, 4, max(1, self.gdp_conv - 1), conv_cols), device=self.dev, dtype=torch.float32)
             self._expert_freq = torch.zeros((self.expert_store.n_layers, self.n_expert), device=self.dev, dtype=torch.int32)
@@ -1173,6 +1174,8 @@ class Mistral5Decoder:
             try:
                 hn = self._forward_hidden_from_emb(self._emb_buf[:T], self._pos_buf[:T], use_fast_causal=True)
                 lg = self.apply_lm_head(hn)
+                if T == 1:
+                    self._out_logits_buf.copy_(lg.to(torch.bfloat16))
                 self._out_tok_buf[:T].copy_(self.greedy(lg))
                 self._out_h_buf[:T].copy_(hn)
             finally:
@@ -1225,9 +1228,11 @@ class Mistral5Decoder:
         auto_promote: bool = True,
         stop_tokens: set[int] | None = None,
         stop_event: threading.Event | None = None,
+        sampling: object | None = None,
     ) -> list[int]:
         p_ids = torch.tensor(prompt_ids, device=self.dev, dtype=torch.long) if isinstance(prompt_ids, list) else prompt_ids.to(self.dev, dtype=torch.long)
         P = int(p_ids.shape[0])
+        use_sample = sampling is not None and not sampling.is_greedy_unpenalized
         use_g = bool(use_cuda_graphs and self._use_uva_graphs)
         if use_g:
             self._capture_step_graph(1)
@@ -1236,7 +1241,16 @@ class Mistral5Decoder:
         logits, _ = self.forward_tokens(p_ids, pos)
         if auto_promote and self._use_uva_graphs:
             self.maybe_promote_hot_experts(min_hit_rate=0.88)
-        first = int(self.greedy(logits[-1:]).item())
+        if use_sample:
+            from radan_engine.stability import init_seen_counts
+            seen = init_seen_counts(p_ids)
+            rng = sampling.make_generator(self.dev)
+            first = sampling.sample_token(logits[-1:], seen, rng)
+            seen[first] = seen.get(first, 0) + 1
+        else:
+            seen = None
+            rng = None
+            first = int(self.greedy(logits[-1:]).item())
         out = [first]
         if on_token is not None:
             on_token(first)
@@ -1247,16 +1261,26 @@ class Mistral5Decoder:
             if stop_event is not None and stop_event.is_set():
                 break
             cur_pos = P + step - 1
+            if cur_pos >= self.max_len:
+                break
             if use_g and (cur_pos + 1) <= self.idx_topk:
                 self._emb_buf[:1].copy_(self._lookup_embed(torch.tensor([cur], dtype=torch.long)))
                 self._pos_buf[0] = cur_pos
                 self._m1_graph.replay()
-                nxt = int(self._out_tok_buf[0].item())
+                if use_sample:
+                    nxt = sampling.sample_token(self._out_logits_buf[0], seen, rng)
+                    seen[nxt] = seen.get(nxt, 0) + 1
+                else:
+                    nxt = int(self._out_tok_buf[0].item())
             else:
                 cur_t = torch.tensor([cur], device=self.dev, dtype=torch.long)
                 pos_t = torch.tensor([cur_pos], device=self.dev, dtype=torch.long)
                 lg, _ = self.forward_tokens(cur_t, pos_t, use_fast_causal=(cur_pos + 1 <= self.idx_topk))
-                nxt = int(self.greedy(lg[-1:]).item())
+                if use_sample:
+                    nxt = sampling.sample_token(lg[-1:], seen, rng)
+                    seen[nxt] = seen.get(nxt, 0) + 1
+                else:
+                    nxt = int(self.greedy(lg[-1:]).item())
             out.append(nxt)
             if on_token is not None:
                 on_token(nxt)
@@ -1671,7 +1695,7 @@ class Mistral5MTPRunner:
         stopped = False
 
         while len(out) < max_new_tokens and not stopped:
-            if stop_event is not None and stop_event.is_set():
+            if (stop_event is not None and stop_event.is_set()) or (pos + self.mtp_depth + 1 > dec.max_len):
                 break
             # 1. Draft `mtp_depth` tokens (CUDA-graphed when pos+j <= idx_topk!)
             drafts: list[int] = []

@@ -26,7 +26,71 @@ from radan_engine.config import RadanConfigStore
 from radan_engine.engine import Engine, _choose_kv_mode, _detect_family, _resolve_tokenizer
 from radan_engine.models import ModelEntry, resolve_model_path, scan_models
 from radan_engine.planner import detect_hardware, plan_model_run, recommend_config
+from radan_engine.stability import (
+    GenerationWatchdog,
+    SamplingConfig,
+    WatchdogEvent,
+    detect_think_sequences,
+    fit_messages_to_context,
+    sanitize_messages_for_prompt,
+)
 from radan_engine.vram import LoadCancelledError, VRAMBudgetError, VRAMGuard, release_gpu_objects, vram_stats
+
+
+class _CombinedEvent:
+    """Stop event that reports set if either user cancel or watchdog stop fires."""
+
+    def __init__(self, primary: threading.Event, local: threading.Event):
+        self._p = primary
+        self._l = local
+
+    def is_set(self) -> bool:
+        return self._p.is_set() or self._l.is_set()
+
+    def set(self) -> None:
+        self._l.set()
+
+
+def _parse_sampling_fields(body: dict) -> dict[str, Any]:
+    def _f(name: str, default: float) -> float:
+        raw = body.get(name)
+        if raw is None or raw == "":
+            return default
+        try:
+            v = float(raw)
+            return v if math.isfinite(v) else default
+        except (TypeError, ValueError):
+            return default
+
+    def _i(name: str, default: int) -> int:
+        raw = body.get(name)
+        if raw is None or raw == "":
+            return default
+        try:
+            return int(float(raw))
+        except (TypeError, ValueError):
+            return default
+
+    raw_seed = body.get("seed")
+    seed_val: int | None = None
+    if raw_seed is not None and raw_seed != "":
+        try:
+            seed_val = int(raw_seed)
+        except (TypeError, ValueError):
+            seed_val = None
+
+    return {
+        "temperature": max(0.0, _f("temperature", 0.0)),
+        "top_p": min(1.0, max(0.0, _f("top_p", 1.0))),
+        "min_p": min(1.0, max(0.0, _f("min_p", 0.0))),
+        "top_k": max(0, _i("top_k", 0)),
+        "repetition_penalty": max(0.5, _f("repetition_penalty", 1.0)),
+        "presence_penalty": _f("presence_penalty", 0.0),
+        "frequency_penalty": _f("frequency_penalty", 0.0),
+        "seed": seed_val,
+        "max_thinking_tokens": max(0, _i("max_thinking_tokens", 0)),
+        "loop_guard": bool(body.get("loop_guard", True)),
+    }
 
 _LOAD_STAGE_ORDER: tuple[tuple[str, str], ...] = (
     ("unload", "Reclaim VRAM"),
@@ -189,6 +253,14 @@ class InferenceRequest:
     stop_strings: list[str] = field(default_factory=list)
     temperature: float = 0.0
     top_p: float = 1.0
+    min_p: float = 0.0
+    top_k: int = 0
+    repetition_penalty: float = 1.0
+    presence_penalty: float = 0.0
+    frequency_penalty: float = 0.0
+    seed: int | None = None
+    max_thinking_tokens: int = 0
+    loop_guard: bool = True
     endpoint: str = "/v1/chat/completions"
     reasoning_effort: str | None = None
     created_ts: float = field(default_factory=time.perf_counter)
@@ -206,6 +278,8 @@ class InferenceRequest:
     prefix_hit_tokens: int = 0
     lookup_drafted: int = 0
     lookup_accepted: int = 0
+    recovery_action: str | None = None
+    context_trimmed_turns: int = 0
     finish_reason: str = "stop"
     slot_id: int | None = None
     status_label: str = "queued"
@@ -269,12 +343,7 @@ def _encode_messages_with_tokenizer(
 ) -> torch.Tensor:
     if tokenizer is None:
         raise ValueError("No tokenizer available for chat messages")
-    norm_msgs = []
-    for m in messages:
-        content = m.get("content", "")
-        if isinstance(content, list):
-            content = "".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type", "text") == "text")
-        norm_msgs.append({"role": m.get("role", "user"), "content": str(content)})
+    norm_msgs = sanitize_messages_for_prompt(messages, strip_prior_thinking=True)
     tmpl = getattr(tokenizer, "chat_template", None)
     if tmpl:
         if reasoning_effort is not None:
@@ -1221,6 +1290,11 @@ class ServingRuntime:
             gen_errored = [False]
             first_seen = [False]
             t_req0 = time.perf_counter()
+            pass_stop = threading.Event()
+            watchdog_ev: list[WatchdogEvent | None] = [None]
+            active_watchdog: list[GenerationWatchdog | None] = [None]
+            pass_tokens: list[int] = []
+            detok_tail: list[str] = [""]
 
             def _detok_loop():
                 while True:
@@ -1229,6 +1303,14 @@ class ServingRuntime:
                         break
                     delta, hit_stop = dec.feed(chunk_ids)
                     if delta:
+                        detok_tail[0] = (detok_tail[0] + delta)[-128:]
+                        if (
+                            req.loop_guard
+                            and watchdog_ev[0] is None
+                            and detok_tail[0][-64:].count("\ufffd") >= 16
+                        ):
+                            watchdog_ev[0] = WatchdogEvent("abort", "gibberish_aborted", trim_tokens=0)
+                            pass_stop.set()
                         req.token_queue.put(("delta", delta))
                     if hit_stop:
                         req.finish_reason = "stop"
@@ -1259,6 +1341,7 @@ class ServingRuntime:
                     req.status_label = "generating"
                     with self._lock:
                         self._slot_states[0] = "decode"
+                pass_tokens.extend(int(t) for t in tok_ids)
                 req.completion_tokens += len(tok_ids)
                 dec_elapsed = max(1e-6, now_pc - getattr(req, "_decode_start_ts", t_req0))
                 if req.completion_tokens > 1:
@@ -1267,28 +1350,141 @@ class ServingRuntime:
                     self.total_tokens += len(tok_ids)
                     self._slot_gen_view[0] = req.completion_tokens
                     self._slot_pos_view[0] = req.prompt_tokens + req.completion_tokens
+                wd = active_watchdog[0]
+                if wd is not None and watchdog_ev[0] is None:
+                    ev = wd.feed(tok_ids, recent_text=detok_tail[0])
+                    if ev.action != "ok":
+                        watchdog_ev[0] = ev
+                        pass_stop.set()
                 raw_q.put(tok_ids)
 
             try:
+                headroom = 128 if self.max_context > 512 else 1
+                min_res = min(256, max(1, self.max_context // 4)) if self.max_context > 0 else 0
                 if isinstance(req.prompt, list) and (not req.prompt or isinstance(req.prompt[0], dict)):
-                    if req.reasoning_effort is not None:
-                        ids = eng.encode_messages(req.prompt, reasoning_effort=req.reasoning_effort)
+                    def _enc_msgs(ms: list[dict]) -> torch.Tensor:
+                        if req.reasoning_effort is not None:
+                            return eng.encode_messages(ms, reasoning_effort=req.reasoning_effort)
+                        return eng.encode_messages(ms)
+
+                    if self.max_context > 0:
+                        ids, trimmed = fit_messages_to_context(
+                            req.prompt, _enc_msgs, max_context=self.max_context, min_gen_reserve=min_res
+                        )
+                        req.context_trimmed_turns = int(trimmed)
                     else:
-                        ids = eng.encode_messages(req.prompt)
+                        ids = _enc_msgs(req.prompt)
                 else:
                     ids = eng.encode(req.prompt, chat=False)
+                    if self.max_context > 0:
+                        budget = max(1, int(self.max_context) - min_res)
+                        if int(ids.shape[0]) > budget:
+                            h = budget // 4
+                            ids = torch.cat([ids[:h], ids[-(budget - h) :]], dim=0) if h > 0 else ids[-budget:]
+                            req.context_trimmed_turns = 1
                 req.prompt_tokens = int(ids.shape[0])
-                headroom = 128 if self.max_context > 512 else 1
                 max_avail = max(1, int(self.max_context) - req.prompt_tokens - headroom) if self.max_context > 0 else (req.max_tokens or 4096)
                 eff_max_new = max_avail if req.max_tokens <= 0 else min(req.max_tokens, max_avail)
                 req._eff_max_tokens = eff_max_new  # type: ignore[attr-defined]
-                gen = eng.generate(
-                    ids.tolist(),
-                    max_new_tokens=eff_max_new,
-                    stop_at_eos=True,
-                    on_tokens=_on_toks,
-                    stop_event=req.stop_event,
+
+                sampling_cfg = SamplingConfig(
+                    temperature=req.temperature,
+                    top_p=req.top_p,
+                    min_p=req.min_p,
+                    top_k=req.top_k,
+                    repetition_penalty=req.repetition_penalty,
+                    presence_penalty=req.presence_penalty,
+                    frequency_penalty=req.frequency_penalty,
+                    seed=req.seed,
                 )
+                open_ids, close_ids, close_inject_ids = detect_think_sequences(tok)
+                prompt_in_thinking = False
+                if tok is not None and req.prompt_tokens > 0:
+                    try:
+                        tail_txt = tok.decode(ids[-8:].tolist(), skip_special_tokens=False)
+                        prompt_in_thinking = tail_txt.rstrip().endswith("<think>")
+                    except Exception:
+                        prompt_in_thinking = False
+                active_watchdog[0] = GenerationWatchdog(
+                    enabled=req.loop_guard,
+                    max_thinking_tokens=req.max_thinking_tokens,
+                    in_thinking=prompt_in_thinking,
+                    think_open_seq=open_ids,
+                    think_close_seq=close_ids,
+                )
+                ids_list = ids.tolist()
+                combined_stop = _CombinedEvent(req.stop_event, pass_stop)
+                try:
+                    gen = eng.generate(
+                        ids_list,
+                        max_new_tokens=eff_max_new,
+                        stop_at_eos=True,
+                        on_tokens=_on_toks,
+                        stop_event=combined_stop,
+                        sampling=sampling_cfg,
+                    )
+                except TypeError:
+                    gen = eng.generate(
+                        ids_list,
+                        max_new_tokens=eff_max_new,
+                        stop_at_eos=True,
+                        on_tokens=_on_toks,
+                        stop_event=combined_stop,
+                    )
+                total_dec_ms = _finite(gen.info.get("decode_ms", 0.0), 0.0) if isinstance(gen.info, dict) else 0.0
+
+                ev1 = watchdog_ev[0]
+                if (
+                    ev1 is not None
+                    and ev1.action == "close_think"
+                    and not req.stop_event.is_set()
+                    and close_inject_ids
+                ):
+                    trim_n = max(0, int(ev1.trim_tokens))
+                    clean_p1 = pass_tokens[: max(0, len(pass_tokens) - trim_n)] if trim_n > 0 else list(pass_tokens)
+                    req.recovery_action = ev1.reason
+                    raw_q.put(close_inject_ids)
+                    req.completion_tokens += len(close_inject_ids)
+                    ids_p2 = ids_list + clean_p1 + close_inject_ids
+                    if self.max_context > 0 and len(ids_p2) > max(1, self.max_context - 64):
+                        ids_p2 = ids_p2[-(self.max_context - 64) :]
+                    rem_new = max(1, eff_max_new - len(clean_p1) - len(close_inject_ids))
+                    if self.max_context > 0:
+                        rem_ctx = max(1, int(self.max_context) - len(ids_p2) - 16)
+                        rem_new = min(rem_new, rem_ctx)
+                    pass_stop = threading.Event()
+                    watchdog_ev[0] = None
+                    wd2 = GenerationWatchdog(
+                        enabled=req.loop_guard,
+                        max_thinking_tokens=0,
+                        in_thinking=False,
+                        think_open_seq=open_ids,
+                        think_close_seq=close_ids,
+                    )
+                    wd2.thinking_closed = True
+                    active_watchdog[0] = wd2
+                    combined_stop2 = _CombinedEvent(req.stop_event, pass_stop)
+                    try:
+                        gen2 = eng.generate(
+                            ids_p2,
+                            max_new_tokens=rem_new,
+                            stop_at_eos=True,
+                            on_tokens=_on_toks,
+                            stop_event=combined_stop2,
+                            sampling=sampling_cfg,
+                        )
+                    except TypeError:
+                        gen2 = eng.generate(
+                            ids_p2,
+                            max_new_tokens=rem_new,
+                            stop_at_eos=True,
+                            on_tokens=_on_toks,
+                            stop_event=combined_stop2,
+                        )
+                    gen = gen2
+                    if isinstance(gen2.info, dict):
+                        total_dec_ms += _finite(gen2.info.get("decode_ms", 0.0), 0.0)
+
                 raw_q.put(None)
                 detok_thread.join()
                 req.accept_rate = None if gen.accept_rate is None else round(_finite(gen.accept_rate, 0.0), 4)
@@ -1298,14 +1494,17 @@ class ServingRuntime:
                     req.lookup_accepted = int(gen.info.get("lookup_accepted", 0) or 0)
                 if req.completion_tokens == 0 and gen.tokens:
                     req.completion_tokens = len(gen.tokens)
-                dec_ms = _finite(gen.info.get("decode_ms", 0.0), 0.0) if isinstance(gen.info, dict) else 0.0
                 wall_dec = max(1e-6, time.perf_counter() - getattr(req, "_decode_start_ts", t_req0))
-                req.decode_s = round(dec_ms / 1000.0 if dec_ms > 0.0 else wall_dec, 4)
+                req.decode_s = round(total_dec_ms / 1000.0 if total_dec_ms > 0.0 else wall_dec, 4)
                 raw_tps = _finite(gen.tokens_per_s, 0.0)
                 if raw_tps <= 0.0 and req.completion_tokens > 0:
                     raw_tps = max(1, req.completion_tokens - (1 if req.completion_tokens > 1 else 0)) / max(1e-6, req.decode_s)
                 req.tokens_per_s = round(raw_tps, 2)
-                if req.stop_event.is_set() and dec._stop_matched:
+                final_ev = watchdog_ev[0]
+                if final_ev is not None and final_ev.action == "abort" and not req.stop_event.is_set():
+                    req.recovery_action = final_ev.reason
+                    req.finish_reason = "gibberish_abort" if "gibberish" in final_ev.reason else "repetition_abort"
+                elif req.stop_event.is_set() and dec._stop_matched:
                     req.finish_reason = "stop"
                 elif req.stop_event.is_set():
                     req.finish_reason = "cancelled"
@@ -1313,6 +1512,8 @@ class ServingRuntime:
                     req.finish_reason = "length"
                 else:
                     req.finish_reason = "stop"
+                if req.context_trimmed_turns > 0 and req.recovery_action is None:
+                    req.recovery_action = "context_trimmed"
                 self._record_sample(req.tokens_per_s, req.tokens_per_s, 1)
                 req.token_queue.put(("done", None))
             except Exception as exc:
@@ -1866,16 +2067,16 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
         stream = bool(body.get("stream", False))
         reasoning_effort = body.get("reasoning_effort")
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}" if is_chat else f"cmpl-{uuid.uuid4().hex[:12]}"
+        sp = _parse_sampling_fields(body)
         req = InferenceRequest(
             request_id=req_id,
             prompt=prompt,
             max_tokens=max_tokens,
             stream=stream,
             stop_strings=stop_strings,
-            temperature=float(body.get("temperature", 0.0)),
-            top_p=float(body.get("top_p", 1.0)),
             endpoint="/v1/chat/completions" if is_chat else "/v1/completions",
             reasoning_effort=str(reasoning_effort).lower() if reasoning_effort is not None else None,
+            **sp,
         )
 
         try:
@@ -1918,6 +2119,8 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
                 "prefix_hit_tokens": req.prefix_hit_tokens,
                 "lookup_drafted": req.lookup_drafted,
                 "lookup_accepted": req.lookup_accepted,
+                "recovery_action": req.recovery_action,
+                "context_trimmed_turns": req.context_trimmed_turns,
                 "slot": req.slot_id,
                 "prompt_tokens": req.prompt_tokens,
                 "completion_tokens": req.completion_tokens,
@@ -2055,6 +2258,8 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
                         "prefix_hit_tokens": req.prefix_hit_tokens,
                         "lookup_drafted": req.lookup_drafted,
                         "lookup_accepted": req.lookup_accepted,
+                        "recovery_action": req.recovery_action,
+                        "context_trimmed_turns": req.context_trimmed_turns,
                         "slot": req.slot_id,
                         "prompt_tokens": req.prompt_tokens,
                         "completion_tokens": req.completion_tokens,
@@ -2118,9 +2323,15 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
 
         thinking = body.get("thinking")
         effort: str | None = None
+        sp = _parse_sampling_fields(body)
         if isinstance(thinking, dict):
             ttype = str(thinking.get("type", "")).lower()
             effort = "off" if ttype == "disabled" else ("high" if ttype == "enabled" else None)
+            if thinking.get("budget_tokens") is not None and sp["max_thinking_tokens"] == 0:
+                try:
+                    sp["max_thinking_tokens"] = max(0, int(thinking["budget_tokens"]))
+                except (TypeError, ValueError):
+                    pass
 
         req_id = f"msg_{uuid.uuid4().hex[:14]}"
         req = InferenceRequest(
@@ -2129,10 +2340,9 @@ class _RadanRequestHandler(BaseHTTPRequestHandler):
             max_tokens=max_tokens,
             stream=stream,
             stop_strings=stop_strings,
-            temperature=float(body.get("temperature", 0.0)),
-            top_p=float(body.get("top_p", 1.0)),
             endpoint="/v1/messages",
             reasoning_effort=effort,
+            **sp,
         )
         try:
             rt.submit(req)

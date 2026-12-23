@@ -80,26 +80,29 @@ function loadInitialThreads(): ChatThread[] {
 }
 
 function loadInitialChatSettings(g: GlobalSettings): ChatSettings {
+  const defaults: ChatSettings = {
+    temperature: g.defaultTemperature,
+    topP: "0.95",
+    repetitionPenalty: "1.0",
+    presencePenalty: "0.0",
+    maxThinkingTokens: "0",
+    loopGuard: true,
+    maxTokensPreset: g.defaultMaxTokensPreset,
+    reasoningEffort: g.defaultReasoningEffort,
+    systemPrompt: "",
+  };
   try {
     const raw = localStorage.getItem(STORAGE_SETTINGS_KEY);
     if (raw) {
       return {
-        temperature: g.defaultTemperature,
-        maxTokensPreset: g.defaultMaxTokensPreset,
-        reasoningEffort: g.defaultReasoningEffort,
-        systemPrompt: "",
+        ...defaults,
         ...JSON.parse(raw),
       };
     }
   } catch {
     // ignore
   }
-  return {
-    temperature: g.defaultTemperature,
-    maxTokensPreset: g.defaultMaxTokensPreset,
-    reasoningEffort: g.defaultReasoningEffort,
-    systemPrompt: "",
-  };
+  return defaults;
 }
 
 const SCREEN_TITLES: Record<ScreenId, string> = {

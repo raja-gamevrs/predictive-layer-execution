@@ -157,6 +157,10 @@ export async function streamChatCompletion(
         if (ev.x_radan && typeof ev.x_radan === "object") {
           telemetry = { ...telemetry, ...ev.x_radan };
         }
+        const finishReason = ev.choices?.[0]?.finish_reason;
+        if (typeof finishReason === "string" && finishReason.length > 0) {
+          telemetry = { ...telemetry, finish_reason: finishReason };
+        }
         if (ev.usage && typeof ev.usage === "object") {
           telemetry = {
             ...telemetry,

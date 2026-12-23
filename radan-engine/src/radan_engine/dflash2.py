@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import torch
 import torch.nn.functional as F
@@ -775,6 +775,8 @@ class MuseGlimmerDFlashRunner:
         prompt_ids: list[int] | torch.Tensor,
         max_new_tokens: int = 128,
         on_token: Callable[[int], None] | None = None,
+        stop_tokens: set[int] | None = None,
+        stop_event: Any | None = None,
     ) -> tuple[list[int], dict]:
         if isinstance(prompt_ids, list):
             p_ids = torch.tensor(prompt_ids, device=self.dev, dtype=torch.long)
@@ -802,7 +804,11 @@ class MuseGlimmerDFlashRunner:
         history.append(first)
         if on_token is not None:
             on_token(first)
-        if max_new_tokens <= 1:
+        if (
+            max_new_tokens <= 1
+            or (stop_tokens and first in stop_tokens)
+            or (stop_event is not None and stop_event.is_set())
+        ):
             return out, {"rounds": 0, "accepted": 0, "drafted": 0, "accept_rate": 0.0, "lookup_hits": 0}
 
         pos = P
@@ -811,8 +817,11 @@ class MuseGlimmerDFlashRunner:
         accepted_total = 0
         drafted_total = 0
         lookup_hits = 0
+        stopped = False
 
-        while len(out) < max_new_tokens:
+        while len(out) < max_new_tokens and not stopped:
+            if stop_event is not None and stop_event.is_set():
+                break
             span = self.tree_size if self.use_tree else self.B
             if pos + span > self.dec.max_len:
                 break
@@ -886,11 +895,16 @@ class MuseGlimmerDFlashRunner:
                     history.append(tok)
                     if on_token is not None:
                         on_token(tok)
+                    if (stop_tokens and tok in stop_tokens) or (stop_event is not None and stop_event.is_set()):
+                        stopped = True
+                        break
                 rounds += 1
                 accepted_total += n_acc
                 drafted_total += self.B - 1
                 if used_lookup and n_acc >= 2:
                     lookup_hits += 1
+                if stopped:
+                    break
                 n_commit = len(kept_nodes)
                 kept_t = torch.tensor(kept_nodes, device=self.dev, dtype=torch.long)
                 self.dec.compact_tree_kv(self._pos_buf, kept_t)
@@ -944,12 +958,17 @@ class MuseGlimmerDFlashRunner:
                 history.append(tok)
                 if on_token is not None:
                     on_token(tok)
+                if (stop_tokens and tok in stop_tokens) or (stop_event is not None and stop_event.is_set()):
+                    stopped = True
+                    break
 
             rounds += 1
             accepted_total += n_acc
             drafted_total += self.B - 1
             if used_lookup and n_acc >= 2:
                 lookup_hits += 1
+            if stopped:
+                break
 
             # Store context KV for the n_acc + 1 accepted positions [pos .. pos + n_acc]
             n_commit = n_acc + 1

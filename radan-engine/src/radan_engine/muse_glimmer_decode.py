@@ -23,7 +23,7 @@ import json
 import math
 from collections import OrderedDict
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import torch
 import torch.nn.functional as F
@@ -1043,44 +1043,78 @@ class MuseGlimmerDecoder:
         max_new_tokens: int = 128,
         use_cuda_graphs: bool = True,
         on_token: Callable[[int], None] | None = None,
+        stop_tokens: set[int] | None = None,
+        stop_event: Any | None = None,
+        sampling: Any | None = None,
     ) -> list[int]:
         if isinstance(prompt_ids, list):
             p_ids = torch.tensor(prompt_ids, device=self.dev, dtype=torch.long)
         else:
             p_ids = prompt_ids.to(self.dev, dtype=torch.long)
         P = int(p_ids.shape[0])
+        use_sample = sampling is not None and not sampling.is_greedy_unpenalized
         if use_cuda_graphs:
             # Capture step graph BEFORE prefill so warmup replays cannot clobber KV slot 0!
-            g, bufs = self.get_step_graph(M=1, capture_aux=False)
+            g, bufs = self.get_step_graph(M=1, capture_aux=False, keep_logits=use_sample)
         self.clear_kv()
         lg, _ = self.prefill_chunked(p_ids, capture_aux=False)
-        first = int(self.greedy(lg[-1:]).item())
+        if use_sample:
+            from radan_engine.stability import init_seen_counts
+            seen = init_seen_counts(p_ids)
+            rng = sampling.make_generator(self.dev)
+            first = sampling.sample_token(lg[-1:], seen, rng)
+            seen[first] = seen.get(first, 0) + 1
+        else:
+            seen = None
+            rng = None
+            first = int(self.greedy(lg[-1:]).item())
         out = [first]
         if on_token is not None:
             on_token(first)
-        if max_new_tokens <= 1:
+        if (
+            max_new_tokens <= 1
+            or (stop_tokens and first in stop_tokens)
+            or (stop_event is not None and stop_event.is_set())
+        ):
             return out
 
         if use_cuda_graphs:
             bufs["toks"][0] = first
             bufs["pos0"][0] = P
             for step in range(1, max_new_tokens):
+                if (stop_event is not None and stop_event.is_set()) or (P + step >= self.max_len):
+                    break
                 g.replay()
-                nxt = int(bufs["out_tok"][0].item())
+                if use_sample:
+                    nxt = sampling.sample_token(bufs["out_logits"][0], seen, rng)
+                    seen[nxt] = seen.get(nxt, 0) + 1
+                else:
+                    nxt = int(bufs["out_tok"][0].item())
                 out.append(nxt)
                 if on_token is not None:
                     on_token(nxt)
+                if stop_tokens and nxt in stop_tokens:
+                    break
                 bufs["toks"][0] = nxt
                 bufs["pos0"][0] = P + step
         else:
             cur = torch.tensor([first], device=self.dev, dtype=torch.long)
             for step in range(1, max_new_tokens):
+                if (stop_event is not None and stop_event.is_set()) or (P + step >= self.max_len):
+                    break
                 pos = torch.tensor([P + step - 1], device=self.dev, dtype=torch.long)
                 lg = self.forward_tokens(cur, pos, pos0=pos, is_prefill=False, apply_softcap=False)
-                nxt_t = self.greedy(lg[-1:])
-                nxt = int(nxt_t.item())
+                if use_sample:
+                    nxt = sampling.sample_token(lg[-1:], seen, rng)
+                    seen[nxt] = seen.get(nxt, 0) + 1
+                    nxt_t = torch.tensor([nxt], device=self.dev, dtype=torch.long)
+                else:
+                    nxt_t = self.greedy(lg[-1:])
+                    nxt = int(nxt_t.item())
                 out.append(nxt)
                 if on_token is not None:
                     on_token(nxt)
+                if stop_tokens and nxt in stop_tokens:
+                    break
                 cur = nxt_t
         return out
